@@ -19,7 +19,7 @@
   &nbsp;·&nbsp;
   <a href="https://github.com/jiijii0/dumbconvert/releases/tag/windows-0.2.0"><b>Windows</b></a>
   &nbsp;·&nbsp;
-  <a href="https://github.com/jiijii0/dumbconvert/releases/tag/windows-linux-alpha.2"><b>Linux alpha</b></a>
+  <a href="https://github.com/jiijii0/dumbconvert/releases/tag/linux-0.2.0"><b>Linux</b></a>
   <br>
   <sub>The Windows and Linux builds have not been tested yet.</sub>
 </p>
@@ -48,7 +48,8 @@ Made for negatives scanned with a digital camera over a white light, colour or B
 2. Move **DumbConvert** to Applications.
 
 Windows: unzip the [Windows release](https://github.com/jiijii0/dumbconvert/releases/tag/windows-0.2.0) and double-click
-`DumbConvert.exe`. Linux (Flatpak): see the [alpha 2 release](https://github.com/jiijii0/dumbconvert/releases/tag/windows-linux-alpha.2).
+`DumbConvert.exe`. Linux: download the [Flatpak](https://github.com/jiijii0/dumbconvert/releases/tag/linux-0.2.0) for your
+machine and run `flatpak install --user DumbConvert-x86_64.flatpak` (or `-aarch64` on ARM).
 These builds have not been tested yet.
 
 ### First launch
