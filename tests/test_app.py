@@ -13,7 +13,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QCheckBox, QComboBox, QCompleter, QLabel
 
 import support
-from simpleneg import pro
+from dumbconvert import pro
 from support import DUST, app, close, close_all, idle, pump, shown_picture, test_file, test_roll, window
 
 
@@ -114,6 +114,44 @@ class CropTest(AppTestCase):
         idle(win)
         self.assertTrue(st.auto_crop, "applying an untouched crop turned Auto crop off")
         self.assertIsNone(st.crop)
+
+    def test_cropping_never_shows_the_white_border(self):
+        app.set_pref("border", True)
+        self.addCleanup(app.set_pref, "border", app.PREF_DEFAULTS["border"])
+        win, _st = self.auto_cropped()
+        win._update_border()
+        self.assertGreater(win.preview._framed(), 0.0, "the border is not on outside the crop tool")
+        win.toggle_crop()
+        self.assertEqual(win.preview._framed(), 0.0, "the crop tool showed the white border")
+        win.toggle_crop(apply=False)
+        idle(win)
+
+    def test_opening_the_crop_shows_the_picture_in_its_place_at_once(self):
+        win, st = self.auto_cropped()
+        shown = win.preview.source
+        x0, y0, x1, y1 = st.auto_rect
+        win.toggle_crop()                             # no wait: what shows before the whole scan renders
+        placed = win.preview.source
+        self.assertAlmostEqual(placed.width(), shown.width() / (x1 - x0), delta=3,
+                               msg="the cropped picture showed enlarged instead of in its place")
+        self.assertAlmostEqual(placed.height(), shown.height() / (y1 - y0), delta=3)
+        idle(win)
+        win.toggle_crop(apply=False)                  # and leaving: the crop at once, not the whole scan
+        self.assertAlmostEqual(win.preview.source.width() / win.preview.source.height(),
+                               shown.width() / shown.height(), delta=0.02)
+        idle(win)
+
+    def test_auto_crop_shows_only_the_final_crop(self):
+        win = self.open_frame()
+        framed = []                                   # per render shown: was the frame already found?
+        real = win.on_preview
+        win.signals.preview.disconnect()
+        win.signals.preview.connect(lambda p, r, rid: (framed.append(win.current.settings.auto_rect is not None), real(p, r, rid))[1])
+        win.autocrop_cb.setChecked(True)
+        idle(win)
+        self.assertIsNotNone(win.current.settings.auto_rect)
+        self.assertTrue(framed, "nothing was shown")
+        self.assertTrue(all(framed), "the picture passed through an approximate crop before the final one")
 
     def searches(self, win):
         """Count the auto crop searches the window starts from here on."""
@@ -414,6 +452,16 @@ class PreviewTest(AppTestCase):
 
 
 class HealInWindowTest(AppTestCase):
+    def setUp(self):
+        from dumbconvert import curves
+        super().setUp()
+        self._curves, curves.ENABLED = curves.ENABLED, False   # healing itself; the print curve softens near-white specks
+
+    def tearDown(self):
+        from dumbconvert import curves
+        curves.ENABLED = self._curves
+        super().tearDown()
+
     def test_click_heals_the_speck(self):
         win = self.open_frame()
         before = shown_picture(win)
@@ -543,6 +591,26 @@ class SelectionTest(AppTestCase):
         self.assertEqual(self.values("cyan")[:3], [1.0, 1.0, 1.0])
         self.assertTrue(win.autowb_btn.isEnabled())
 
+
+    def test_develop_reaches_the_selection_and_undoes(self):
+        # the Develop preset sits above the faders now: it edits the selection like they do
+        win = self.open_roll()
+        self.select([0, 1, 2])
+        box = win.develop_box
+        i = box.findData("look")
+        box.setCurrentIndex(i)
+        box.activated.emit(i)
+        idle(win)
+        self.assertEqual([p.settings.develop for p in win.photos], ["look"] * 3 + ["neutral"],
+                         "Develop missed a selected frame or reached one not selected")
+        win._history_timer.stop()
+        win._commit_history()
+        win.undo()
+        idle(win)
+        self.assertEqual([p.settings.develop for p in win.photos[:3]], ["neutral"] * 3, "undo left a frame on DC Conversion")
+        win.redo()
+        idle(win)
+        self.assertEqual([p.settings.develop for p in win.photos[:3]], ["look"] * 3)
 
 class RollListTest(AppTestCase):
     """A short screen with several rolls: the roll list scrolls."""
@@ -688,14 +756,14 @@ class BatchEditTest(AppTestCase):
         refine = set(self.win_fields())
         self.assertEqual(refine - synced, set(), "Refine controls Sync Roll cannot send")
         win = self.open_roll(3)
-        self.assertEqual(set(win.sliders) | set(win.hsl_sliders) | {"paper"}, refine,
+        self.assertEqual(set(win.sliders) | set(win.hsl_sliders) | {"paper", "develop"}, refine,
                          "a Refine control was added: list it in win_fields so Sync and undo are tested for it")
         self.select([0])
         st = win.current.settings
         for key in refine:
             value = getattr(st, key)
             if isinstance(value, str):
-                setattr(st, key, "kodak_endura")
+                setattr(st, key, {"paper": "kodak_endura", "develop": "look_grade"}[key])
                 continue
             setattr(st, key, tuple(0.4 if i == 2 else v for i, v in enumerate(value)) if isinstance(value, tuple)
                     else (0.7 if value < 0.5 else 0.1))
@@ -720,7 +788,7 @@ class BatchEditTest(AppTestCase):
     def win_fields():
         """Every setting a Refine control edits: the sliders and the colour mixer."""
         return ["exposure", "highlight_tone", "shadow_tone", "white_point", "black_point", "temp", "tint",
-                "sharpen", "color_noise", "glow", "hsl_hue", "hsl_saturation", "hsl_luminance", "paper"]
+                "split_highlights", "split_shadows", "sharpen", "color_noise", "glow", "hsl_hue", "hsl_saturation", "hsl_luminance", "paper", "develop"]
 
     def test_undo_takes_back_a_whole_sync(self):
         # Cmd+Z after Sync Roll only undid the current frame's last edit
@@ -792,7 +860,47 @@ class BatchEditTest(AppTestCase):
         self.assertFalse(boxes["Crop and rotation"].isChecked())
         boxes["Colour (C / M / Y, temp, tint)"].setChecked(False)
         win._sync_pop.close()
-        self.assertEqual(json.loads(app.pref("sync")), ["exposure", "saturation", "tone", "refine", "paper", "points", "mixer"])
+        self.assertEqual(json.loads(app.pref("sync")), ["exposure", "saturation", "tone", "refine", "paper", "develop", "points", "mixer", "split"])
+
+
+    def test_copy_options_choose_what_paste_carries_and_undo_takes_it_back(self):
+        import json
+        app.set_pref("copy", "")
+        self.addCleanup(app.set_pref, "copy", "")
+        win = self.open_roll(3)
+        self.select([0])
+        st = win.current.settings
+        st.density, st.temp, st.fine_rotation = 1.3, 0.4, 2.0
+        win.load_controls(st)
+        win._history_timer.stop()
+        win._commit_history()
+        win.copy_settings()
+        win._copy_choices()
+        boxes = {cb.text(): cb for cb in win._copy_pop.findChildren(app.QCheckBox)}
+        self.assertTrue(boxes["Exposure, density and contrast"].isChecked())
+        self.assertFalse(boxes["Crop and rotation"].isChecked(), "Copy carries the crop by default")
+        boxes["Colour (C / M / Y, temp, tint)"].setChecked(False)
+        win._copy_pop.close()
+        self.assertNotIn("colour", json.loads(app.pref("copy")))
+        self.assertIn("colour", win._sync_keys(), "Copy's options changed Sync's")
+        target = win.photos[2]
+        before = target.settings.copy()
+        self.select([2])
+        win.paste_settings()
+        idle(win)
+        self.assertAlmostEqual(target.settings.density, 1.3, msg="a ticked group was not pasted")
+        self.assertEqual(target.settings.temp, before.temp, "an unticked group was pasted")
+        self.assertEqual(target.settings.fine_rotation, before.fine_rotation, "the straightening was pasted")
+        win.undo()
+        idle(win)
+        self.assertAlmostEqual(target.settings.density, before.density, msg="Cmd+Z did not take the paste back")
+        win.redo()
+        idle(win)
+        self.assertAlmostEqual(target.settings.density, 1.3)
+        boxes_off = {k: False for k in app.SYNC_GROUPS}
+        app.set_pref("copy", json.dumps([k for k, on in boxes_off.items() if on]))
+        win.paste_settings()
+        self.assertIn("Nothing to paste", win.statusBar().currentMessage())
 
 
 class TrashAfterExportTest(AppTestCase):
@@ -1358,6 +1466,13 @@ class RefineTabsTest(AppTestCase):
         self.assertEqual(split.objectName(), "syncSplit")
         self.assertLess(win.sync_gear.x() - (win.sync_btn.x() + win.sync_btn.width()), 3)
 
+    def test_copy_options_sit_inside_the_copy_button(self):
+        win = self.open_refine()
+        split = win.copy_btn.parentWidget()
+        self.assertIs(win.copy_gear.parentWidget(), split, "the options arrow is not joined to Copy")
+        self.assertEqual(split.objectName(), "syncSplit")
+        self.assertLess(win.copy_gear.x() - (win.copy_btn.x() + win.copy_btn.width()), 3)
+
     def _drag(self, win, slider, value):
         """A real drag on a slider's track to `value`, then the pause that makes it one undo step."""
         from PySide6.QtCore import QPoint, Qt
@@ -1375,7 +1490,7 @@ class RefineTabsTest(AppTestCase):
         win = self.open_refine()
         for key, slider in win.sliders.items():
             win._refine_tab({"exposure": 0, "highlight_tone": 0, "shadow_tone": 0, "white_point": 0, "black_point": 0,
-                             "temp": 1, "tint": 1}.get(key, 2))
+                             "temp": 1, "tint": 1, "split_highlights": 1, "split_shadows": 1}.get(key, 2))
             pump(0.05)
             before = getattr(win.current.settings, key)
             target = 0.6 if before < 0.5 else 0.1
@@ -1456,6 +1571,85 @@ class RefineTabsTest(AppTestCase):
         st.grayscale = False
         win.load_controls(st)
 
+    def test_the_develop_picker_switches_presets_and_undoes(self):
+        win = self.open_refine()
+        box = win.develop_box
+        self.assertTrue(box.isVisible(), "the Develop preset is hidden away: it sits above the colour faders")
+        self.assertEqual([box.itemData(i) for i in range(box.count())], ["neutral", "look", "look_grade"])
+        self.assertEqual(box.currentData(), "neutral", "a new photo does not start on Neutral")
+        i = box.findData("look_grade")
+        box.setCurrentIndex(i)
+        box.activated.emit(i)
+        idle(win)
+        win._history_timer.stop()
+        win._commit_history()
+        self.assertEqual(win.current.settings.develop, "look_grade")
+        win.undo()
+        self.assertEqual(win.current.settings.develop, "neutral")
+        self.assertEqual(box.currentData(), "neutral", "the picker did not follow the undo")
+        win.redo()
+        self.assertEqual(box.currentData(), "look_grade")
+        st = win.current.settings
+        st.grayscale = True
+        win.load_controls(st)
+        self.assertFalse(box.isEnabled(), "B&W film offers a Develop preset")
+        st.grayscale = False
+        win.load_controls(st)
+
+    def test_the_roll_develop_sets_every_frame_and_undoes(self):
+        win = self.win = window()
+        win.add_rolls([test_roll(3, name="Roll develop")])
+        idle(win)
+        box = win.roll_develop_box
+        self.assertEqual(box.currentData(), "neutral")
+        i = box.findData("look")
+        box.setCurrentIndex(i)
+        box.activated.emit(i)
+        idle(win)
+        self.assertEqual({p.settings.develop for p in win.photos}, {"look"}, "a frame of the roll kept its preset")
+        self.assertEqual(win.develop_box.currentData(), "look", "the frame's picker did not follow the roll")
+        win.undo()
+        idle(win)
+        self.assertEqual(win.current.settings.develop, "neutral")
+        win.redo()
+        idle(win)
+        self.assertEqual(win.current.settings.develop, "look")
+
+    def test_cine_and_bw_film_develop_neutral(self):
+        app.set_pref("develop", "look")
+        self.addCleanup(app.set_pref, "develop", "neutral")
+        win = self.win = window()
+        win.add_rolls([test_roll(2, name="Cine roll")])
+        idle(win)
+        self.assertFalse(hasattr(win, "push_box"), "the push / pull picker is back")
+        stocks = {d["displayName"]: d["id"] for d in app.engine.film_stocks()}
+        for name, develop, enabled in (("CineStill 800T", "neutral", True), ("Kodak Gold 200", "look", True),
+                                       ("Kodak Vision3 250D", "neutral", True), ("Ilford HP5 Plus", "neutral", False),
+                                       ("Kodak Ektacolor Pro 400 (formerly Portra 400)", "look", True)):
+            with self.subTest(film=name):
+                win.stock_box.setCurrentIndex(win.stock_box.findData(stocks[name]))
+                win.on_stock_changed(0)
+                idle(win)
+                self.assertEqual({p.settings.develop for p in win.photos}, {develop})
+                self.assertEqual(win.roll_develop_box.currentData(), develop)
+                self.assertEqual(win.roll_develop_box.isEnabled(), enabled)
+        win.undo()
+        idle(win)
+        self.assertEqual(win.current.settings.develop, "neutral", "Cmd+Z did not take the film's Develop back")
+
+    def test_new_frames_take_the_develop_preference(self):
+        win = self.win = window()
+        win.add_rolls([test_roll(2, name="Develop default")])
+        idle(win)
+        self.assertEqual({p.settings.develop for p in win.photos}, {"neutral"}, "new frames do not start on Neutral")
+        close(win)
+        app.set_pref("develop", "look")
+        self.addCleanup(app.set_pref, "develop", "neutral")
+        win = self.win = window()
+        win.add_rolls([test_roll(2, name="Develop pref")])
+        idle(win)
+        self.assertEqual({p.settings.develop for p in win.photos}, {"look"})
+
     def test_a_click_on_a_slider_name_or_value_does_nothing(self):
         from PySide6.QtCore import QPoint, Qt
         from PySide6.QtTest import QTest
@@ -1480,6 +1674,7 @@ class RefineTabsTest(AppTestCase):
         st.grayscale = True
         win.load_controls(st)
         self.assertTrue(win.mixer.isHidden())
+        self.assertTrue(win.split_box.isHidden(), "B&W film offers split toning")
         self.assertFalse(win.bw_joke.isHidden(), "B&W film should get the joke instead")
         first = win.bw_joke.joke()
         win._refine_tab(0)
@@ -1488,8 +1683,117 @@ class RefineTabsTest(AppTestCase):
         st.grayscale = False
         win.load_controls(st)
         self.assertFalse(win.mixer.isHidden())
+        self.assertFalse(win.split_box.isHidden())
         self.assertTrue(win.bw_joke.isHidden())
 
+    def test_the_colour_page_reads_white_balance_split_toning_mixer(self):
+        win = self.open_refine()
+        win._refine_tab(1)
+        pump(0.05)
+        tops = [w.mapTo(win, w.rect().topLeft()).y() for w in (win.wb_box, win.split_box, win.mixer)]
+        self.assertEqual(tops, sorted(tops), "the Color page is not White balance, Split toning, Mixer")
+        f = win.sliders["split_highlights"]
+        self.assertEqual(f.text_for(0.0), "Off")
+        self.assertIsNone(f.text_for(0.4))
+
+    def test_split_toning_tints_the_render_and_is_off_at_zero(self):
+        tone = app.engine.to_config(app.engine.Settings(split_highlights=0.1, split_shadows=0.6)).toning
+        self.assertGreater(tone.highlight_tint_strength, 0.0)
+        self.assertGreater(tone.shadow_tint_strength, 0.0)
+        self.assertLess(tone.highlight_tint_hue, tone.shadow_tint_hue, "the slider does not run red to magenta")
+        tone = app.engine.to_config(app.engine.Settings()).toning
+        self.assertEqual((tone.highlight_tint_strength, tone.shadow_tint_strength), (0.0, 0.0))
+        tone = app.engine.to_config(app.engine.Settings(split_shadows=0.5, grayscale=True)).toning
+        self.assertEqual(tone.shadow_tint_strength, 0.0, "B&W film was split toned")
+
+
+class RetinaPreviewTest(AppTestCase):
+    """The preview is rendered at the picture area's own pixels, so a Retina screen shows it one to one."""
+
+    def test_the_preview_follows_the_screen_pixels(self):
+        win = window(1440, 900)
+        win.add_rolls([test_roll(2, name="Retina")])
+        idle(win)
+        pv = win.preview
+        base = win._preview_size()
+        self.assertEqual(base % app.PREVIEW_STEP, 0)
+        self.assertGreaterEqual(base, app.PREVIEW_SIZE)
+        pv.devicePixelRatioF = lambda: 2.0
+        r = pv.image_rect()
+        want = min(max(max(r.width(), r.height()) * 2.0, app.PREVIEW_SIZE), app.PREVIEW_MAX)
+        self.assertGreaterEqual(win._preview_size(), want - 1)
+        self.assertLessEqual(win._preview_size(), app.PREVIEW_MAX)
+        win._preview_resized()                         # the area now holds more pixels: render again
+        idle(win)
+        self.assertGreaterEqual(max(pv.source.width(), pv.source.height()), want - app.PREVIEW_STEP)
+
+
+    def test_a_dragged_slider_renders_lighter_then_sharp(self):
+        from dumbconvert import engine
+        if not engine.gpu_active():
+            self.skipTest("sharp drafts need the graphics card")
+        win = window(1440, 900)
+        win.add_rolls([test_roll(2, name="Retina drafts")])
+        idle(win)
+        win._preview_size = lambda: app.PREVIEW_MAX     # a Retina screen's picture area
+        sizes, real = [], engine.preview
+        engine.preview = lambda path, st, size, *a, **kw: (sizes.append(size), real(path, st, size, *a, **kw))[1]
+        try:
+            win.nudge("density", 1)                       # one click: sharp at once
+            idle(win)
+            self.assertEqual(sizes[-1], app.PREVIEW_MAX, "a single step rendered soft")
+            sizes.clear()
+            for _ in range(6):                            # a drag: edits close together
+                win.nudge("density", 1)
+                pump(0.03)
+            self.assertIn(app.PREVIEW_MOVING, sizes, "a dragged slider rendered at the full screen size")
+            idle(win)
+            win._settled()                                # the slider stops
+            idle(win)
+            self.assertEqual(sizes[-1], app.PREVIEW_MAX, "the sharp render never followed")
+        finally:
+            engine.preview = real
+
+
+    def test_a_drag_on_an_ordinary_screen_keeps_one_size(self):
+        # a change of render size mid-drag decoded the scan again: the picture stalled as a slider started
+        from dumbconvert import engine
+        if not engine.gpu_active():
+            self.skipTest("sharp drafts need the graphics card")
+        win = window(1440, 900)
+        win.add_rolls([test_roll(2, name="One size drafts")])
+        idle(win)
+        win._preview_size = lambda: app.PREVIEW_SIZE
+        sizes, real = [], engine.preview
+        engine.preview = lambda path, st, size, *a, **kw: (sizes.append(size), real(path, st, size, *a, **kw))[1]
+        try:
+            for _ in range(6):
+                win.nudge("density", 1)
+                pump(0.03)
+            idle(win)
+            win._settled()
+            idle(win)
+        finally:
+            engine.preview = real
+        self.assertEqual(set(sizes), {app.PREVIEW_SIZE}, "the drag changed the render size")
+        self.assertFalse(win.render_timer.isActive())
+
+    def test_contrast_is_measured_before_its_first_move(self):
+        # Contrast measures the frame first: unmeasured, its first move waited for a decode and a CPU render
+        from dumbconvert import engine
+        win = window(1440, 900)
+        win.add_rolls([test_roll(2, name="Contrast ready")])
+        idle(win)
+        p = win.current
+        self.assertTrue(engine.contrast_ready(p.path, p.settings), "the frame was not measured for Contrast ahead")
+        calls, real = [], engine._meter
+        engine._meter = lambda *a, **k: (calls.append(engine.contrast_ready(a[0], a[1])), real(*a, **k))[1]
+        try:
+            win.nudge("contrast", 1)
+            idle(win)
+        finally:
+            engine._meter = real
+        self.assertTrue(calls and all(calls), "the first Contrast move measured the frame")
 
 class SharpFullViewTest(AppTestCase):
     """F: in full view the whole picture shows at full resolution, not the preview enlarged."""
@@ -1508,6 +1812,7 @@ class SharpFullViewTest(AppTestCase):
         for i in range(2):
             support.negative(folder / f"big{i}.tif", size=(2400, 3600), exposure=1.0 + 0.2 * i, dust=False)
         win = window(1440, 900)
+        win._preview_size = lambda: app.PREVIEW_SIZE   # a preview with fewer pixels than the screen
         win.add_rolls([folder])
         idle(win)
         pv = win.preview
@@ -1543,7 +1848,7 @@ class SharpFullViewTest(AppTestCase):
 
     def test_resting_on_a_frame_renders_it_ahead(self):
         import support
-        from simpleneg import engine
+        from dumbconvert import engine
         folder = support.TMP / "Ahead scans"
         folder.mkdir(exist_ok=True)
         for i in range(2):
@@ -1594,17 +1899,21 @@ class SharpFullViewTest(AppTestCase):
 
     def test_zooming_in_again_reuses_the_full_resolution_picture(self):
         import support
-        from simpleneg import engine
+        from dumbconvert import engine
         folder = support.TMP / "Zoom scans"
         folder.mkdir(exist_ok=True)
         for i in range(2):
             support.negative(folder / f"zoom{i}.tif", size=(2400, 3600), exposure=1.0 + 0.2 * i, dust=False)
         win = self.win = window(1440, 900)
+        win._preview_size = lambda: app.PREVIEW_SIZE   # a preview with fewer pixels than the scan
         win.add_rolls([folder])
         idle(win)
         pv = win.preview
         calls, released = [], []
         win._prefetch_timer.timeout.disconnect()          # no render ahead: this counts the zoom's own
+        win.zoom_pool.waitForDone()                       # ...and none still running from before
+        pump(0.2)
+        win._detail.clear()
         real_full, real_release = engine.preview_full, engine.release_cache
         engine.preview_full = lambda *a, **kw: (calls.append(a), real_full(*a, **kw))[1]
         engine.release_cache = lambda: (released.append(1), real_release())[1]
@@ -1798,6 +2107,8 @@ class FilmStockTest(AppTestCase):
         payloads = []
         win.signals.roll.connect(lambda grp, r: payloads.append(r[0]))
         gold = next(d["id"] for d in app.engine.film_stocks() if d["displayName"] == "Kodak Gold 200")
+        for ph in g.photos:                           # only a Neutral roll is measured frame by frame
+            ph.settings.develop = "neutral"
         win._set_roll_stock(g, "other-color")
         first = g.analysis_id
         win._set_roll_stock(g, gold)                  # while the first one runs
@@ -1829,6 +2140,8 @@ class RollProgressTest(AppTestCase):
         win.add_rolls([test_roll(4, name="Progress roll")])
         idle(win)
         g = win.group
+        for ph in g.photos:                           # only a Neutral roll is measured frame by frame
+            ph.settings.develop = "neutral"
         win._set_roll_stock(g, "other-color")
         idle(win, 300)
         self.assertTrue(g.analyzed)
@@ -1847,6 +2160,124 @@ class RollProgressTest(AppTestCase):
         self.assertFalse(bar._hide.isActive(), "a running analysis would hide")
         self.assertLess(bar.value(), 0.5, "a new analysis did not start the bar from empty")
         g.analyzing = False
+
+
+class LoadingRevealTest(AppTestCase):
+    """Opening a roll: every frame shows its negative at once, then turns into its conversion, one after
+    another in filmstrip order, while the foot of the window counts them."""
+
+    def _held(self, gate, slow=None):
+        """engine.thumbnail held until `gate` is set; `slow` frames take a little longer."""
+        import threading
+        real = app.engine.thumbnail
+        seen = []
+
+        def thumb(path, st, size):
+            seen.append((path.name, st.raw_wb, threading.get_ident()))
+            gate.wait(30)
+            if slow and path.name in slow:
+                time.sleep(slow[path.name])
+            return real(path, st, size)
+        return thumb, seen
+
+    def _until(self, cond, timeout=30):
+        end = time.time() + timeout
+        while time.time() < end and not cond():
+            pump(0.02)
+        return cond()
+
+    def test_the_negatives_show_before_the_conversions(self):
+        import threading
+        from unittest import mock
+        gate = threading.Event()
+        thumb, _ = self._held(gate)
+        with mock.patch.object(app.engine, "thumbnail", thumb):
+            win = self.win = window(1440, 900)
+            win.add_rolls([test_roll(4, name="Negative roll")])
+            g = win.group
+            self.assertTrue(self._until(lambda: all(ph.neg is not None for ph in g.photos)), "no negatives")
+            self.assertFalse(any(ph.shown for ph in g.photos), "a frame turned before its conversion")
+            self.assertTrue(all(ph.item.data(Qt.UserRole) is not None for ph in g.photos),
+                            "the filmstrip does not show the negatives")
+            self.assertTrue(self._until(lambda: not g.wb_pending))
+            self.assertEqual(win.roll_progress.label.text(), "Negative roll: converting…  0 of 4")
+            gate.set()
+            idle(win)
+        self.assertTrue(all(ph.shown and ph.fade == 1.0 and ph.prev is None for ph in g.photos))
+        self.assertTrue(g.revealed_all)
+        self.assertTrue(win.roll_progress.isVisible())
+        self.assertIn(win.roll_progress.label.text(), ("Negative roll: converted", "Negative roll: roll analysed",
+                                                       "Negative roll: choose the film stock"))
+
+    def test_frames_turn_in_filmstrip_order(self):
+        # the first frame's conversion finishes last: none of the others turns before it
+        import threading
+        from unittest import mock
+        gate = threading.Event()
+        gate.set()
+        thumb, _ = self._held(gate, slow={"frame01.tif": 1.0})
+        order = []
+        with mock.patch.object(app.engine, "thumbnail", thumb):
+            win = self.win = window(1440, 900)
+            real = win._start_fade
+            win._start_fade = lambda ph, prev: (order.append(ph.path.name), real(ph, prev))
+            win.add_rolls([test_roll(4, name="Order roll")])
+            idle(win)
+        order = list(dict.fromkeys(order))           # the turn from the negative; a Neutral roll's analysis fades again
+        self.assertEqual(order, sorted(order), "the frames turned out of order")
+        self.assertEqual(len(order), 4)
+
+    def test_a_roll_converts_on_its_white_balance_from_the_start(self):
+        # the roll's one white balance is known before any frame converts: no second render of every frame
+        # (a DC Conversion roll: a Neutral one renders again on its measured baseline, by design)
+        from unittest import mock
+        app.set_pref("develop", "look")
+        self.addCleanup(app.set_pref, "develop", "neutral")
+        import threading
+        gate = threading.Event()
+        gate.set()
+        thumb, seen = self._held(gate)
+        shots = {"frame01.tif": (1.8, 1.0, 2.0), "frame02.tif": (1.7, 1.0, 2.2), "frame03.tif": (1.9, 1.0, 2.1)}
+        with mock.patch.object(app.engine, "thumbnail", thumb), \
+                mock.patch.object(app.engine, "as_shot_white_balance", lambda p: shots[p.name]):
+            win = self.win = window(1440, 900)
+            win.add_rolls([test_roll(3, name="AWB load roll")])
+            idle(win)
+        self.assertEqual(len(seen), 3, "a frame converted more than once on loading")
+        self.assertTrue(all(wb == (1.8, 1.0, 2.1) for _, wb, _ in seen), f"converted before the roll's balance: {seen}")
+
+    def test_a_frame_that_fails_does_not_hold_back_the_others(self):
+        from unittest import mock
+        real = app.engine.thumbnail
+
+        def thumb(path, st, size):
+            if path.name == "frame02.tif":
+                raise RuntimeError("broken file")
+            return real(path, st, size)
+        with mock.patch.object(app.engine, "thumbnail", thumb):
+            win = self.win = window(1440, 900)
+            win.add_rolls([test_roll(4, name="Broken roll")])
+            idle(win)
+        g = win.group
+        self.assertTrue(g.photos[1].failed)
+        self.assertTrue(all(ph.shown for i, ph in enumerate(g.photos) if i != 1), "a failed frame held back the rest")
+        self.assertTrue(g.revealed_all)
+
+    def test_removing_a_roll_while_it_loads(self):
+        win = self.win = window(1440, 900)
+        win.add_rolls([test_roll(4, name="Gone roll")])
+        pump(0.05)
+        win.remove_group(win.group)
+        idle(win)
+        self.assertFalse(win._fading)
+        self.assertFalse(win._thumb_wait)
+
+    def test_later_edits_change_the_thumbnail_without_a_fade(self):
+        win = self.open_roll(3)
+        win.nudge("density", 1)
+        idle(win)
+        self.assertFalse(win._fading)
+        self.assertTrue(all(ph.fade == 1.0 for ph in win.photos))
 
 
 class SessionSaveTest(AppTestCase):
@@ -2275,7 +2706,7 @@ class SwitchTest(AppTestCase):
 
 
 class WheelTest(AppTestCase):
-    """Hover a slider and scroll: it follows the fingers, a step per steady amount of movement."""
+    """Hover a slider and scroll: nothing changes. A value moves by a drag, a click on its arrows or a key."""
 
     @staticmethod
     def swipe(widget, dx=0, dy=0, inverted=False, events=1):
@@ -2285,29 +2716,36 @@ class WheelTest(AppTestCase):
                             Qt.NoButton, Qt.NoModifier, Qt.ScrollUpdate, inverted)
             QApplication.sendEvent(widget, e)
 
-    def test_faders_follow_the_fingers_gently(self):
+    def test_scrolling_over_a_fader_changes_nothing(self):
         win = self.open_frame()
         fader = win.steppers["density"]
-        self.swipe(fader.track, dy=4, events=5)         # 20 px: not yet a step
-        self.assertEqual(fader.steps(), 0, "a small swipe already moved the fader")
-        self.swipe(fader.track, dy=4, events=7)         # 48 px in all: two steps
-        self.assertEqual(fader.steps(), 2)
-        self.swipe(fader.track, dy=24, inverted=True, events=2)   # natural scrolling: the fingers went down
-        self.assertEqual(fader.steps(), 0, "natural scrolling moved the fader the wrong way")
-        self.swipe(fader.track, dx=-48)                 # sideways: not this fader's direction
-        self.assertEqual(fader.steps(), 0)
+        before = repr(win.current.settings)
+        for dx, dy in ((0, 48), (0, -48), (-48, 0), (48, 0)):
+            self.swipe(fader.track, dx=dx, dy=dy, events=4)
+        self.assertEqual(fader.steps(), 0, "scrolling moved the fader")
+        self.assertEqual(repr(win.current.settings), before)
 
-    def test_a_horizontal_slider_follows_a_sideways_swipe(self):
+    def test_scrolling_over_a_line_slider_changes_nothing(self):
         win = self.open_frame()
         win.more_btn.setChecked(True)
         idle(win)
-        s = win.sliders["sharpen"]
+        for key in ("sharpen", "temp", "split_shadows"):
+            s = win.sliders[key]
+            start = s.value()
+            for dx, dy in ((-48, 0), (48, 0), (0, -100), (0, 100)):
+                self.swipe(s, dx=dx, dy=dy, events=3)
+            with self.subTest(slider=key):
+                self.assertEqual(s.value(), start, "scrolling moved the slider")
+                self.assertEqual(getattr(win.current.settings, key), start)
+
+    def test_a_clicked_qt_slider_ignores_the_wheel_too(self):
+        win = self.open_frame()
+        s = win.grid_size
+        s.setFocus()
         start = s.value()
-        self.swipe(s, dx=-48)                           # Qt's + is left: this is the fingers to the right
-        self.assertAlmostEqual(s.value(), round(start + 2 * s.step, 2))
-        self.assertAlmostEqual(win.current.settings.sharpen, s.value())
-        self.swipe(s, dy=-100)                          # a vertical swipe scrolls the panel instead
-        self.assertAlmostEqual(s.value(), round(start + 2 * s.step, 2), msg="a vertical swipe moved the slider")
+        self.swipe(s, dy=120, events=3)
+        self.swipe(s, dx=-120, events=3)
+        self.assertEqual(s.value(), start, "the wheel moved the grid size slider")
 
 
 class GridViewTest(AppTestCase):
@@ -2398,6 +2836,26 @@ class VintageThemeTest(AppTestCase):
         self.assertEqual(app.THEME, "dark")
         self.assertEqual(app.COLORS, before, "turning the theme off did not bring the app's own colours back")
         self.assertTrue(win.accent_picker.isEnabled())
+
+
+class SettingsMoveTest(unittest.TestCase):
+    """Settings an earlier version kept under its old name come along once, never over newer ones."""
+
+    def test_old_settings_are_copied_once(self):
+        import support
+        from dumbconvert import move_legacy
+        from PySide6.QtCore import QSettings
+        old = QSettings(str(support.TMP / "legacy.ini"), QSettings.IniFormat)
+        new = QSettings(str(support.TMP / "current.ini"), QSettings.IniFormat)
+        old.setValue("pref/accent", "blue")
+        old.setValue("pref/gpu", "false")
+        new.setValue("pref/gpu", "true")
+        move_legacy(new, old)
+        self.assertEqual(new.value("pref/accent"), "blue")
+        self.assertEqual(new.value("pref/gpu"), "true", "an old setting overwrote a newer one")
+        old.setValue("pref/accent", "green")
+        move_legacy(new, old)
+        self.assertEqual(new.value("pref/accent"), "blue", "the old settings were copied again")
 
 
 class LogTest(unittest.TestCase):

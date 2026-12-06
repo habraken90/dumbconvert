@@ -1,6 +1,6 @@
 # Lab print: how the numbers were made
 
-`simpleneg/engine.py` `PRINT_CHARACTER` holds, per film stock and colour-mixer band, the hue turn
+`dumbconvert/engine.py` `PRINT_CHARACTER` holds, per film stock and colour-mixer band, the hue turn
 and chroma factor between DumbConvert's straight conversion and the same negative printed on photo
 paper. They come from a spectral simulation built only on manufacturer data:
 

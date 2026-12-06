@@ -140,3 +140,52 @@ class TestGpuFinishParity(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipUnless(GPUDevice.get().is_available, "GPU not available")
+class TestGpuFilmFinishParity(TestGpuFinishParity):
+    def _colour_image(self) -> np.ndarray:
+        rng = np.random.default_rng(11)
+        h, w = 64, 64
+        hue = np.linspace(0, 2 * np.pi, w, dtype=np.float32)[None, :].repeat(h, 0)
+        lum = np.linspace(0.02, 0.95, h, dtype=np.float32)[:, None].repeat(w, 1)
+        sat = rng.uniform(0.0, 0.8, (h, w)).astype(np.float32)
+        img = np.stack([lum * (1 + sat * np.cos(hue + k * 2.094)) for k in range(3)], -1)
+        return np.ascontiguousarray(np.clip(img, 0.0, 1.0))
+
+    def test_film_finish(self):
+        from negpy.services.rendering.image_processor import ImageProcessor
+
+        processor = ImageProcessor()
+        if processor.engine_gpu is None:
+            self.skipTest("GPU engine not initialised")
+        base = WorkspaceConfig()
+        settings = replace(
+            base, lab=replace(base.lab, film_rolloff=0.6, film_shadow_chroma=0.5, film_chroma_knee=0.8, film_chroma_lift=0.4)
+        )
+        img = self._colour_image()
+        cpu = self._render(processor, settings, img, prefer_gpu=False)
+        gpu = self._render(processor, settings, img, prefer_gpu=True)
+        plain_cpu = self._render(processor, base, img, prefer_gpu=False)
+        self.assertGreater(float(np.mean(np.abs(cpu - plain_cpu))), 0.002, "the film finish changed nothing")
+        self.assertLess(float(np.mean(np.abs(cpu - gpu))), 0.01)
+        self.assertLess(float(np.max(np.abs(cpu - gpu))), 0.04)
+
+    def test_channel_curves(self):
+        from negpy.features.lab.models import CURVE_KNOTS
+        from negpy.services.rendering.image_processor import ImageProcessor
+
+        processor = ImageProcessor()
+        if processor.engine_gpu is None:
+            self.skipTest("GPU engine not initialised")
+        x = np.linspace(0.0, 1.0, CURVE_KNOTS)
+        knots = tuple(np.concatenate([np.minimum(x * 1.15, 1.0), x ** 1.2, x ** 0.85]))
+        base = WorkspaceConfig()
+        settings = replace(base, lab=replace(base.lab, channel_curves=knots))
+        img = self._colour_image()
+        cpu = self._render(processor, settings, img, prefer_gpu=False)
+        gpu = self._render(processor, settings, img, prefer_gpu=True)
+        plain_cpu = self._render(processor, base, img, prefer_gpu=False)
+        self.assertGreater(float(np.mean(np.abs(cpu - plain_cpu))), 0.002, "the channel curves changed nothing")
+        self.assertLess(float(np.mean(np.abs(cpu - gpu))), 0.01)
+        self.assertLess(float(np.max(np.abs(cpu - gpu))), 0.04)

@@ -4,18 +4,21 @@ import numpy as np
 from negpy.domain.interfaces import PipelineContext
 from negpy.domain.types import ImageBuffer
 from negpy.features.lab.logic import (
+    _map_row_blocks,
     apply_chroma_denoise,
     chroma_denoise_radius,
     apply_glow_and_halation,
     apply_lab_sharpening,
     apply_exposure,
+    apply_channel_curves,
+    apply_film_finish,
     apply_hsl,
     apply_tone,
     apply_wb,
     apply_saturation,
     auto_masking,
 )
-from negpy.features.lab.models import LabConfig, hsl_active
+from negpy.features.lab.models import LabConfig, channel_curves_active, film_finish_active, hsl_active
 
 
 class PhotoLabProcessor:
@@ -51,7 +54,15 @@ class PhotoLabProcessor:
                 bw=self.mono,
             )
 
-        c = self.config                                # last, on the finished positive (lab.wgsl too)
+        img = np.ascontiguousarray(img, dtype=np.float32)
+        # last, on the finished positive (lab.wgsl too); per pixel, so in row blocks: each step's
+        # temporaries are a block's size, not a full-resolution export's
+        img = _map_row_blocks(img, self._per_pixel)
+
+        return negpy_core.clip01(np.ascontiguousarray(img, dtype=np.float32))
+
+    def _per_pixel(self, img: ImageBuffer) -> ImageBuffer:
+        c = self.config
         if not self.mono and (c.wb_temp or c.wb_tint):
             img = apply_wb(img, c.wb_temp, c.wb_tint)
         if c.exposure_ev != 0.0:
@@ -60,5 +71,8 @@ class PhotoLabProcessor:
             img = apply_tone(img, c.tone_highlights, c.tone_shadows, c.tone_whites, c.tone_blacks)
         if not self.mono and hsl_active(c):            # after sharpening: lab.wgsl's sharpen state holds L*
             img = apply_hsl(img, c.hsl_hue, c.hsl_saturation, c.hsl_luminance)
-
-        return negpy_core.clip01(np.ascontiguousarray(img, dtype=np.float32))
+        if not self.mono and film_finish_active(c):
+            img = apply_film_finish(img, c.film_rolloff, c.film_shadow_chroma, c.film_chroma_knee, c.film_chroma_lift)
+        if channel_curves_active(c):
+            img = apply_channel_curves(img, c.channel_curves)
+        return np.asarray(img, dtype=np.float32)

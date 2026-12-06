@@ -17,7 +17,7 @@ OUT=$ROOT/dist/windows
 APP=$OUT/DumbConvert
 PY_VERSION=3.14.10                     # the same Python line as the Mac app (3.14)
 TARGET=x86_64-pc-windows-gnu
-VERSION=$(.venv/bin/python -c "import simpleneg; print(simpleneg.__version__)")
+VERSION=$(.venv/bin/python -c "import dumbconvert; print(dumbconvert.__version__)")
 # The same package versions as the Mac build
 WHEELS="PySide6-Essentials==6.12.0 shiboken6==6.12.0 numpy==2.5.4 pillow==13.0.0 rawpy==0.27.0 tifffile==2026.6.1
         imagecodecs==2026.11.11 imageio==2.38.1 piexif==1.1.3 wgpu==0.31.1 pillow-heif==1.8.1"
@@ -77,7 +77,7 @@ rm -rf "$Q"/*.exe "$Q"/qml "$Q"/translations "$Q"/metatypes "$Q"/include "$Q"/ty
 # Where this Python looks for code: its own library, the packages, the app and NegPy
 PTH=$(ls "$APP"/python/python3*._pth)
 printf 'python314.zip\r\n.\r\nLib\\site-packages\r\n..\\app\r\n..\\app\\vendor\\negpy\r\nimport site\r\n' > "$PTH"
-rsync -a --exclude __pycache__ simpleneg "$APP/app/"
+rsync -a --exclude __pycache__ dumbconvert "$APP/app/"
 for part in negpy gear icc crosstalk VERSION; do
   rsync -a --exclude __pycache__ --exclude '*.pyc' "vendor/negpy/$part" "$APP/app/vendor/negpy/"
 done

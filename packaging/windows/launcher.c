@@ -1,4 +1,4 @@
-/* DumbConvert.exe: starts the app with the Python that sits next to it (python\pythonw.exe -m simpleneg).
+/* DumbConvert.exe: starts the app with the Python that sits next to it (python\pythonw.exe -m dumbconvert).
    Built by build.sh with zig; it only exists so there is a normal program to double-click, with an icon. */
 #include <windows.h>
 #include <stdio.h>
@@ -18,7 +18,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR ansi_args, int 
     while (*args == L' ' || *args == L'\t') args++;
 
     static wchar_t line[32768];
-    _snwprintf(line, 32767, L"\"%ls\\python\\pythonw.exe\" -m simpleneg %ls", dir, args);
+    _snwprintf(line, 32767, L"\"%ls\\python\\pythonw.exe\" -m dumbconvert %ls", dir, args);
     line[32767] = 0;
 
     STARTUPINFOW si;

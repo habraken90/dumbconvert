@@ -76,7 +76,7 @@ modules:
     buildsystem: simple
     build-commands:
       - mkdir -p /app/share/dumbconvert/vendor/negpy
-      - cp -r simpleneg /app/share/dumbconvert/
+      - cp -r dumbconvert /app/share/dumbconvert/
       - cp -r vendor/negpy/negpy vendor/negpy/gear vendor/negpy/icc vendor/negpy/crosstalk vendor/negpy/VERSION
         /app/share/dumbconvert/vendor/negpy/
       - find /app/share/dumbconvert -name __pycache__ -prune -exec rm -rf {} +

@@ -15,13 +15,13 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/jiijii0/dumbconvert/releases/tag/v0.1.0-beta.2"><b>macOS beta</b></a>
+  <a href="https://github.com/jiijii0/dumbconvert/releases/tag/v0.2.0"><b>macOS</b></a>
   &nbsp;·&nbsp;
-  <a href="https://github.com/jiijii0/dumbconvert/releases/tag/windows-linux-alpha.2"><b>Windows alpha</b></a>
+  <a href="https://github.com/jiijii0/dumbconvert/releases/tag/windows-0.2.0"><b>Windows</b></a>
   &nbsp;·&nbsp;
   <a href="https://github.com/jiijii0/dumbconvert/releases/tag/windows-linux-alpha.2"><b>Linux alpha</b></a>
   <br>
-  <sub>The Windows and Linux alphas have not been tested yet.</sub>
+  <sub>The Windows and Linux builds have not been tested yet.</sub>
 </p>
 
 ![DumbConvert](docs/screenshot.png)
@@ -44,15 +44,16 @@ Made for negatives scanned with a digital camera over a white light, colour or B
 
 ## Install
 
-1. Download the zip from the [macOS beta](https://github.com/jiijii0/dumbconvert/releases/tag/v0.1.0-beta.2) and unzip it.
+1. Download the zip from the [macOS release](https://github.com/jiijii0/dumbconvert/releases/tag/v0.2.0) and unzip it.
 2. Move **DumbConvert** to Applications.
 
-Windows and Linux (Flatpak): see the [alpha 2 release](https://github.com/jiijii0/dumbconvert/releases/tag/windows-linux-alpha.2)
-for the files and how to install them. These builds have not been tested yet.
+Windows: unzip the [Windows release](https://github.com/jiijii0/dumbconvert/releases/tag/windows-0.2.0) and double-click
+`DumbConvert.exe`. Linux (Flatpak): see the [alpha 2 release](https://github.com/jiijii0/dumbconvert/releases/tag/windows-linux-alpha.2).
+These builds have not been tested yet.
 
 ### First launch
 
-The beta is not signed by Apple, so macOS blocks it once.
+The app is not signed by Apple, so macOS blocks it once.
 
 1. Open DumbConvert. macOS says it cannot be opened. Click **Done**.
 2. Go to **System Settings › Privacy & Security**, scroll down, click **Open Anyway**.

@@ -28,13 +28,13 @@ rm -rf build dist
   --add-data "$N/icc:icc" --add-data "$N/crosstalk:crosstalk" --add-data "$N/gear:gear" \
   --add-data "$N/VERSION:." \
   --add-data "LICENSE:." \
-  --add-data "simpleneg/icons:simpleneg/icons" \
-  packaging/dumbconvert.py
+  --add-data "dumbconvert/icons:dumbconvert/icons" \
+  packaging/launch.py
 # What the app never uses (unused image codecs, Qt's PDF/QML/virtual keyboard); stops if anything still needs it
 .venv/bin/python packaging/slim.py dist/DumbConvert.app
 # Memory: macOS gives freed picture memory back at once instead of caching gigabytes of it
-# (see main() in simpleneg/app.py). Must be in the Info.plist: it is read when the app starts.
-VERSION=$(.venv/bin/python -c "import simpleneg; print(simpleneg.__version__)")
+# (see main() in dumbconvert/app.py). Must be in the Info.plist: it is read when the app starts.
+VERSION=$(.venv/bin/python -c "import dumbconvert; print(dumbconvert.__version__)")
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" dist/DumbConvert.app/Contents/Info.plist
 /usr/libexec/PlistBuddy -c "Add :LSEnvironment dict" dist/DumbConvert.app/Contents/Info.plist
 /usr/libexec/PlistBuddy -c "Add :LSEnvironment:MallocSpaceEfficient string 1" dist/DumbConvert.app/Contents/Info.plist

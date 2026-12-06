@@ -211,6 +211,25 @@ def test_a_full_xtrans_decode_runs_markesteijn_on_every_core() -> None:
     assert np.array_equal(rgb_cam, np.eye(3, dtype=np.float32))          # a file with no matrix: LibRaw's identity
 
 
+def test_a_mosaic_negpy_core_cannot_tile_is_demosaiced_by_libraw() -> None:
+    """negpy_core refuses a mosaic smaller than its tile: the decode falls back to LibRaw's Markesteijn
+    instead of failing the file."""
+    from unittest.mock import patch
+
+    import rawpy
+
+    import negpy.services.rendering.image_processor as ip
+
+    raw, algos = _XTransRaw(), []
+    real = raw.postprocess
+    raw.postprocess = lambda **kw: (algos.append(kw["demosaic_algorithm"]), real(**kw))[1]
+    with patch.object(ip, "loader_factory") as lf:
+        lf.get_loader.return_value = (raw, {})
+        rgb, _ = ImageProcessor()._decode_sensor_rgb("/x.raf", linear_raw=True, fast=False)
+    assert algos == [rawpy.DemosaicAlgorithm.LINEAR, rawpy.DemosaicAlgorithm.AHD]
+    assert rgb.shape == (6, 6, 3)
+
+
 def test_a_highlight_mode_leaves_the_demosaic_to_libraw() -> None:
     """LibRaw rebuilds blown highlights after its own demosaic, so that decode stays whole in LibRaw."""
     import rawpy

@@ -4,7 +4,7 @@ All the colour science (film base detection, density normalization, paper
 curves, dye models, cast removal...) is NegPy's, in vendor/negpy (GPLv3).
 This file only does four things:
 
-  1. `Settings`   - the simple controls SimpleNeg shows.
+  1. `Settings`   - the simple controls DumbConvert shows.
   2. `to_config`  - translate them into NegPy's WorkspaceConfig.
   3. `preview` / `export` - ask NegPy to render a file.
   4. `auto_wb`    - a small grey-world white balance on top of NegPy's result.
@@ -29,6 +29,7 @@ from negpy.services.assets.crosstalk import CrosstalkProfiles
 from negpy.infrastructure.loaders.constants import SUPPORTED_RAW_EXTENSIONS
 from negpy.services.rendering.image_processor import ImageProcessor
 
+from dumbconvert import curves, grade
 
 IMAGE_EXTENSIONS = {".tif", ".tiff", ".jpg", ".jpeg", ".png"} | {
     e.lower() for e in SUPPORTED_RAW_EXTENSIONS
@@ -91,7 +92,14 @@ PRINT_CHARACTER_FUJI = tuple(tuple(round(float(np.mean(col)), 2) for col in zip(
 # The look only ever takes colour away: this conversion is already more colourful than the print, and
 # a band above the average (Fujifilm reds, +31 % on Superia X-TRA) made reds and skin go neon.
 PRINT_CHROMA_REF = 0.91
-PRINT_STRENGTH = 0.7    # of the measured difference: the look, kept subtle (sliders adjust on top)
+# A finished print, not a starting point: the centre of Contrast and Saturation sits this far above
+# the automatic conversion, so the sliders move from a lab-scan look.
+LOOK_CONTRAST = 0.0
+LOOK_SATURATION = 1.0
+# How a colour frame is developed, DumbConvert's colour engine: (key, name). Neutral is the plain conversion;
+# DC Conversion balances each photo (dumbconvert/curves.py); DC Conversion + Grade adds the grade on top (dumbconvert/grade.py).
+DEVELOPS = (("neutral", "Neutral"), ("look", "DC Conversion"), ("look_grade", "DC Conversion + Grade"))
+PRINT_STRENGTH = 1.0    # of the measured difference: the film printed on its paper (sliders adjust on top)
 LAB_PRINT = "lab"
 
 
@@ -104,16 +112,53 @@ def print_character(film: str) -> tuple[tuple, tuple]:
             tuple(PRINT_STRENGTH * min(c / PRINT_CHROMA_REF - 1.0, 0.0) for c in chroma))
 
 
+# Scan rendering: how a lab-style scan turns each hue against this conversion, per colour-mixer band
+# (red .. magenta), in degrees, measured on 118 camera-scanned frames from four rolls. It applies to every
+# colour negative at SCAN_HUE_STRENGTH; a chosen film's own character adds on top.
+SCAN_HUE_TURNS = (-0.9, -3.3, -7.6, -10.8, -5.8, -6.9, -17.9, -17.6)
+SCAN_HUE_STRENGTH = 0.7
+
+
+def scan_hue() -> tuple:
+    """The scan rendering as colour-mixer hue values (red .. magenta)."""
+    from negpy.features.lab.logic import HSL_HUE_DEGREES
+    return tuple(SCAN_HUE_STRENGTH * d / HSL_HUE_DEGREES for d in SCAN_HUE_TURNS)
+
+
 def _mixer(st: "Settings") -> tuple[tuple, tuple]:
-    """The colour mixer NegPy gets: the photo's own, on top of the Lab print look (colour film only).
-    With no film stock chosen there is no look to give: the conversion is left straight, so
-    choosing a film is what brings its character."""
+    """The colour mixer NegPy gets: the photo's own, on the scan rendering and, with a film stock chosen,
+    its Lab print look (colour film only)."""
     hue, sat = tuple(st.hsl_hue), tuple(st.hsl_saturation)
-    if st.paper != LAB_PRINT or st.mode != "color" or st.grayscale or not st.stock:
+    if st.paper != LAB_PRINT or st.mode != "color" or st.grayscale:
+        return hue, sat
+    hue = tuple(float(np.clip(u + s, -1.0, 1.0)) for u, s in zip(hue, scan_hue()))
+    if not st.stock:
         return hue, sat
     ph, ps = print_character(st.film)
     return (tuple(float(np.clip(u + p, -1.0, 1.0)) for u, p in zip(hue, ph)),     # turns add up
             tuple(float(np.clip((1 + u) * (1 + p) - 1, -1.0, 1.0)) for u, p in zip(sat, ps)))   # chroma scales multiply
+
+
+# Split toning, NegPy's toning stage (after the lab, so DC Conversion's curves never undo it): a slider's
+# 0..1 runs across the CIELAB hues from red (SPLIT_HUE_START) to magenta, at one gentle strength; 0 is no tint.
+SPLIT_HUE_START, SPLIT_HUE_SPAN = 30.0, 330.0
+SPLIT_STRENGTH = 0.25           # NegPy's *_tint_strength: 1 moves a*/b* by 20
+
+
+def split_hue(v: float) -> float:
+    """The CIELAB hue, in degrees, of a split-toning slider's value."""
+    return SPLIT_HUE_START + SPLIT_HUE_SPAN * float(v)
+
+
+def _split(st: "Settings") -> dict:
+    """NegPy's split toning for the frame: colour film only."""
+    if st.mode != "color" or st.grayscale:
+        return {}
+    out = {}
+    for key, v in (("highlight", st.split_highlights), ("shadow", st.split_shadows)):
+        if v > 0:
+            out[f"{key}_tint_hue"], out[f"{key}_tint_strength"] = split_hue(v), SPLIT_STRENGTH
+    return out
 
 
 def print_looks(grayscale: bool) -> list[tuple[str, str]]:
@@ -172,6 +217,10 @@ class Settings:
     # White balance on the positive, like a raw converter's: -1 .. 1 (NegPy lab wb_temp / wb_tint)
     temp: float = 0.0              # cooler (blue) ← → warmer (amber)
     tint: float = 0.0              # greener ← → more magenta
+    # Split toning, the hue that tints the highlights and the shadows: 0 = none, else 0..1 across the
+    # colours, red to magenta (split_hue); colour film only
+    split_highlights: float = 0.0
+    split_shadows: float = 0.0
     # Finish
     glow: float = 0.0              # 0 .. 1: soft glow around bright areas, like a minilab scan
     sharpen: float = 0.25          # 0 .. 1 (NegPy's default)
@@ -197,12 +246,13 @@ class Settings:
     film: str = "Generic C41"    # crosstalk profile (dye unmix matrix); set from the roll's film stock
     stock: str = ""              # the film stock chosen for the roll ("" = none): Lab print follows it
     paper: str = "lab"           # print look: "lab" = Lab print (PRINT_CHARACTER), "neutral" = none, else a NegPy paper
+    develop: str = "neutral"     # key of DEVELOPS: the conversion's preset (colour only)
     # The roll's one white balance (R, G, B multipliers) its camera RAWs decode on: a camera in auto
     # white balance balances each frame differently, and the same film base would read differently
     raw_wb: tuple | None = None
     light: str = "white"         # the scanning light, from Settings: "white" (broadband panel) or "rgb" (narrowband LEDs)
     crosstalk: float = 1.0       # 0 = off .. 1 = full matrix. White light mixes the layers: unmix fully
-    cast_removal: float = 0.2    # NegPy default 0.5
+    cast_removal: float = 0.2    # NegPy default 0.5, which tints the greys of a roll; the auto grade balances greys per frame
     skin_protection: float = 0.5    # NegPy's default: lower let skin go red on warm stocks (Fujifilm)
     border: float = 0.05         # fraction of each edge ignored when measuring
     # Vignetting fix (same for the whole roll: it belongs to the scanning setup)
@@ -227,11 +277,19 @@ class Settings:
 EXPOSURE_STOPS = 2.0  # Exposure at the end of its slider, in stops (one slider step = 0.1 stop)
 
 
+def _contrast(st: Settings) -> float:
+    """The contrast a frame renders at: its slider, from the finished look's centre."""
+    return st.contrast + LOOK_CONTRAST
+
+
 def to_config(st: Settings, uncropped: bool = False, path: Path | None = None,
-              long_edge: int | None = None) -> WorkspaceConfig:
+              long_edge: int | None = None, *, look: dict | None = None,
+              channel_curves: tuple | None = None) -> WorkspaceConfig:
     """`uncropped=True` renders the whole frame (used while editing the crop).
     `path` is the scan being rendered and `long_edge` its render size (None: the whole decode):
-    Contrast measures the scan as that render will (see _with_contrast)."""
+    Contrast measures the scan as that render will (see _with_contrast), and the frame's Develop preset
+    is measured on it: DC Conversion's curves (dumbconvert/curves.py) or the grade's settings (dumbconvert/grade.py), unless
+    `channel_curves` or `look` give the ones to use (`()` / `{}`: none of the frame's own)."""
     flat = {
         "process_mode": MODES[st.mode],
         # The print look: "neutral" is NegPy's "Digital", an ideal print with no paper dyes. A look of
@@ -241,8 +299,8 @@ def to_config(st: Settings, uncropped: bool = False, path: Path | None = None,
         "density": st.density,
         # ISO-R grade: lower number = more contrast, 115 is normal.
         # With a scan to measure, Contrast is applied afterwards on the frame's own automatic contrast.
-        "grade": 115.0 if path is not None else float(np.clip(115.0 - 70.0 * (st.contrast - 1.0), 50.0, 180.0)),
-        "saturation": st.saturation,
+        "grade": 115.0 if path is not None else float(np.clip(115.0 - 70.0 * (_contrast(st) - 1.0), 50.0, 180.0)),
+        "saturation": st.saturation * LOOK_SATURATION,
         "cast_removal_strength": st.cast_removal,
         "skin_protection": st.skin_protection,
         # White light mixes the dye layers; extra separation gives back what it loses. RGB light does not.
@@ -256,6 +314,7 @@ def to_config(st: Settings, uncropped: bool = False, path: Path | None = None,
         # Zone filtration (1.0 = 20 CC). Warmth = yellow plus a little red, tint = magenta
         "wb_temp": st.temp,
         "wb_tint": st.tint,
+        **_split(st),
         "glow_amount": st.glow,
         "sharpen": st.sharpen,
         "chroma_denoise": 3.0 * st.color_noise,
@@ -327,10 +386,81 @@ def to_config(st: Settings, uncropped: bool = False, path: Path | None = None,
             flat["crop_rect"] = tuple(st.auto_rect)
         elif st.auto_crop:
             flat["crop_from_auto"] = True        # until the search (find_auto_crop) answers
+    colour = st.mode == "color" and not st.grayscale
+    if colour and st.develop in ("look", "look_grade") and channel_curves is None and path is not None and curves.ENABLED:
+        channel_curves = auto_curves(path, st)
+    if channel_curves:
+        flat["channel_curves"] = channel_curves
+    if colour and st.develop == "look_grade":
+        if look is None and path is not None:
+            look = auto_grade(path, st)
+        grade.apply(flat, look or {})
     cfg = WorkspaceConfig.from_flat_dict(flat)
-    if path is not None and abs(st.contrast - 1.0) > 1e-6:
+    if path is not None and abs(_contrast(st) - 1.0) > 1e-6:
         cfg = _with_contrast(cfg, path, st, uncropped, long_edge)
     return cfg
+
+def _whole_scan(path: Path, st: Settings, look: dict | None = None, with_curves: bool = False) -> tuple[np.ndarray, np.ndarray]:
+    """An analysis render of the whole scan (with DC Conversion's curves only when asked), and the picture in it
+    (the auto crop's box; the whole scan when there is none)."""
+    cfg = to_config(st, True, path, curves.ANALYSIS_EDGE, look=look, channel_curves=None if with_curves else ())
+    # keep_source: the render that asked for this measure decodes the same scan next, on this thread
+    whole = _processor().render_display_array(str(path), cfg, source_hash(path), curves.ANALYSIS_EDGE,
+                                              prefer_gpu=False, fast_decode=True, keep_small=True, keep_source=True)
+    if whole is None:
+        raise RuntimeError(f"NegPy could not render {path.name}")
+    picture = whole
+    if st.auto_rect:
+        h, w = whole.shape[:2]
+        x0, y0, x1, y1 = st.auto_rect
+        box = whole[int(y0 * h):int(np.ceil(y1 * h)), int(x0 * w):int(np.ceil(x1 * w))]
+        if min(box.shape[:2]) > 16:
+            picture = box
+    return whole, picture
+
+
+def _measured_as(st: Settings) -> Settings:
+    """The frame as its presets measure it: the look at its defaults (but the preset), the whole scan."""
+    neutral, defaults = st.copy(), Settings()
+    for f in _LOOK_FIELDS:
+        if f != "develop":
+            setattr(neutral, f, getattr(defaults, f))
+    neutral.crop, neutral.fine_rotation, neutral.auto_crop = None, 0.0, False
+    return neutral
+
+
+def auto_grade(path: Path, st: Settings) -> dict:
+    """The frame's grade layer (dumbconvert/grade.py), measured once per film and roll: its highlights as
+    they print before the curves, then its brightness and its shadow and highlight colour on DC Conversion."""
+    neutral = _measured_as(st)
+    key = (source_hash(path), flat_profile_id(neutral), repr(neutral))
+    found = grade.cached(key)
+    if found is None:
+        found = grade.highlights(_whole_scan(path, neutral, look={})[1])
+        on_auto = _whole_scan(path, neutral, look=found, with_curves=True)[1]
+        found = dict(found, tone_shift=grade.tone_shift(on_auto), blue_calm=grade.blue_calm(on_auto),
+                     highlight_hold=grade.highlight_hold(on_auto), **grade.edit(on_auto))
+        grade.remember(key, found)
+    return found
+
+
+def auto_curves(path: Path, st: Settings) -> tuple:
+    """The frame's Auto curves (dumbconvert/curves.py), measured once per film and roll; empty for B&W.
+    The picture is the auto crop's box (not your crop or straightening), and the film's border around
+    it, when the scan shows one, prints black."""
+    if st.mode != "color" or st.grayscale:
+        return ()
+    neutral = _measured_as(st)
+    neutral.develop = "neutral"                  # the plain conversion is what the curves start from
+    key = (source_hash(path), flat_profile_id(neutral), repr(neutral))
+    found = curves.cached(key)
+    if found is not None:
+        return found
+    whole, picture = _whole_scan(path, neutral)
+    found = curves.choose(picture, curves.rebate_level(curves.encoded(whole)))
+    curves.remember(key, found)
+    return found
+
 
 # ---------------------------------------------------------------------------
 # Cleaning areas
@@ -394,22 +524,48 @@ def _widen_grade_ladder():
 _widen_grade_ladder()
 # Settings that change the picture's look but not what the film measures (the meter ignores them)
 _LOOK_FIELDS = ("contrast", "density", "saturation", "cyan", "magenta", "yellow", "highlight_tone", "shadow_tone",
-                "temp", "tint", "glow", "sharpen", "paper",
+                "temp", "tint", "split_highlights", "split_shadows", "glow", "sharpen", "paper", "develop",
                 "color_noise", "heal_spots", "heal_areas", "white_point", "black_point", "exposure",
                 "hsl_hue", "hsl_saturation", "hsl_luminance")
 _meters: dict[tuple, dict] = {}
 _meters_lock = threading.Lock()
 
 
-def _meter(path: Path, st: Settings, uncropped: bool = False, long_edge: int | None = None) -> dict:
-    """What NegPy's light meter reads on this frame, rendered at `long_edge` (cached: it only
-    changes with the framing, the film, the roll and the render size, not with the look).
-    The reading depends on the size and on how the scan was shrunk, so it is taken on the
-    same downsample the render uses; a reading from another size prints another curve."""
+METER_EDGE = 1600      # px: the viewer at any size (its drafts too), zoom and export share one reading
+METER_SMALL = 800      # px: renders smaller than this (thumbnails) read at their own size
+
+
+def _meter_key(path: Path, st: Settings, uncropped: bool, long_edge: int | None) -> tuple:
+    long_edge = long_edge if long_edge is not None and long_edge < METER_SMALL else METER_EDGE
     neutral, defaults = st.copy(), Settings()
     for f in _LOOK_FIELDS:
         setattr(neutral, f, getattr(defaults, f))
-    key = (source_hash(path), flat_profile_id(neutral), repr(neutral), uncropped, long_edge)
+    return (source_hash(path), flat_profile_id(neutral), repr(neutral), uncropped, long_edge), neutral, long_edge
+
+
+def contrast_ready(path: Path, st: Settings, uncropped: bool = False) -> bool:
+    """Whether the viewer's Contrast reading of this frame is measured (prepare_contrast)."""
+    try:
+        key = _meter_key(path, st, uncropped, None)[0]
+    except OSError:
+        return True
+    with _meters_lock:
+        return key in _meters
+
+
+def prepare_contrast(path: Path, st: Settings, uncropped: bool = False):
+    """Measure the frame for Contrast ahead of time (half a second of decode and conversion), so the
+    first move of the slider renders as quickly as any other."""
+    _meter(path, st, uncropped, None)
+
+
+def _meter(path: Path, st: Settings, uncropped: bool = False, long_edge: int | None = None) -> dict:
+    """What NegPy's light meter reads on this frame (cached: it only changes with the framing, the
+    film, the roll and the size, not with the look). The reading depends on the downsample, so a
+    thumbnail reads at its own size; the viewer at any size, its drafts included, reads at METER_EDGE,
+    so a slider's draft prints the same curve as the sharp render after it, and a full-size render
+    never runs the whole pipeline at full resolution to meter."""
+    key, neutral, long_edge = _meter_key(path, st, uncropped, long_edge)
     with _meters_lock:
         if key in _meters:
             return _meters[key]
@@ -445,9 +601,9 @@ def _with_contrast(cfg: WorkspaceConfig, path: Path, st: Settings, uncropped: bo
     ex, mode = cfg.exposure, cfg.process.process_mode
     slope = auto_sliders._auto_slope(ex, mode, m)
     if slope is None:                    # nothing measured: plain paper grades
-        return replace(cfg, exposure=replace(ex, grade=float(np.clip(115.0 - 70.0 * (st.contrast - 1.0), 50.0, 180.0))))
+        return replace(cfg, exposure=replace(ex, grade=float(np.clip(115.0 - 70.0 * (_contrast(st) - 1.0), 50.0, 180.0))))
     held = auto_sliders.print_shown_values(ex, mode, m)       # the holds the automatic applied
-    target = float(np.clip(slope * np.exp(CONTRAST_GAIN * (st.contrast - 1.0)),
+    target = float(np.clip(slope * np.exp(CONTRAST_GAIN * (_contrast(st) - 1.0)),
                            EXPOSURE_CONSTANTS["slope_min"], EXPOSURE_CONSTANTS["slope_max"]))
     paper = auto_sliders._paper(ex, mode)[0]
     grade = slope_to_grade(target, m["norm_density_range"], slope_gain(paper))
@@ -683,6 +839,7 @@ def preview(path: Path, st: Settings, long_edge: int, uncropped: bool = False,
     """
     cfg = to_config(st, uncropped, path, long_edge)
     if gpu:
+        _processor().release_source_cache()       # a decode a measure kept, which the card's render cannot use
         # the viewer: its shrunk decode is kept (shared with prefetch_preview), the full one is not needed
         return _display_render(path, cfg, long_edge, True, False, keep_small=True)
     arr = _processor().render_display_array(
@@ -725,7 +882,8 @@ def thumbnail(path: Path, st: Settings, long_edge: int) -> np.ndarray:
 def preview_full(path: Path, st: Settings, background: bool = False) -> np.ndarray:
     """The picture at full resolution (a full raw decode, no half-size shortcut): for zooming in.
     Keeps the decode in this thread's memory for the next zoomed render; release_cache() frees it.
-    `background`: rendered ahead of a zoom, on a quarter of the cores, so the preview keeps the rest."""
+    `background`: rendered ahead of a zoom, on a quarter of the cores, so the preview keeps the rest; its
+    graphics-card textures (gigabytes at full resolution) are freed after it, as only the picture is kept."""
     import negpy_core
     if background:
         negpy_core.set_background_thread(True)
@@ -734,6 +892,9 @@ def preview_full(path: Path, st: Settings, background: bool = False) -> np.ndarr
     finally:
         if background:
             negpy_core.set_background_thread(False)
+            ip = _gpu_processors.get(threading.get_ident())
+            if ip is not None:
+                ip.cleanup(release_source_cache=False, collect=False)
 
 
 _exposures: dict = {}
@@ -819,11 +980,12 @@ def source_long_edge(path: Path) -> int:
 
 
 def release_cache():
-    """Free this thread's decoded scan (a full-resolution one is large)."""
+    """Free this thread's decoded scan and its graphics-card textures (at full resolution both are large;
+    on a Mac the card's memory is the computer's)."""
     _processor().release_source_cache()
     ip = _gpu_processors.get(threading.get_ident())
     if ip is not None:
-        ip.release_source_cache()
+        ip.cleanup(collect=False)
 
 
 # Export formats: key -> (menu label, file extension)
@@ -998,10 +1160,10 @@ def _png_with_metadata(png: bytes, exif: bytes | None, xmp: bytes | None) -> byt
     return png[:cut] + chunks + png[cut:]
 
 
-# Memory while exporting. A full-resolution render needs about 75 bytes per pixel of the scan
-# at its peak (measured: 1.9 GB for 26 MP, 4.4 GB for 61 MP). Exports run in parallel only while
+# Memory while exporting: a full-resolution render's peak per pixel of the scan, with a margin
+# (tests/test_performance.py holds every export under it). Exports run in parallel only while
 # their estimated total stays inside a share of the Mac's memory; otherwise they take turns.
-EXPORT_BYTES_PER_PIXEL = 75
+EXPORT_BYTES_PER_PIXEL = 90
 EXPORT_MEMORY_SHARE = 0.4
 
 
@@ -1179,12 +1341,12 @@ def write_dng(out: Path, path: Path, st: Settings, metadata=None, mosaic: bool =
     tags = [
         (50706, "B", 4, (1, 4, 0, 0), True),          # DNGVersion 1.4
         (50707, "B", 4, (1, 1, 0, 0), True),          # DNGBackwardVersion
-        (50708, "s", 0, "SimpleNeg", True),            # UniqueCameraModel (what the profile belongs to)
+        (50708, "s", 0, "DumbConvert", True),            # UniqueCameraModel (what the profile belongs to)
         (50721, 10, 9, _srational(xyz_to_cam.ravel()), True),   # ColorMatrix1 (10 = SRATIONAL)
         (50778, "H", 1, 21, True),                     # CalibrationIlluminant1 = D65
         (50728, 5, 3, _srational((1, 1, 1)), True),    # AsShotNeutral (5 = RATIONAL): white = (1,1,1)
         (50730, 10, 1, _srational((0,)), True),        # BaselineExposure 0
-        (50936, "s", 0, "SimpleNeg Linear", True),     # ProfileName
+        (50936, "s", 0, "DumbConvert Linear", True),     # ProfileName
         (50940, "f", 4, (0.0, 0.0, 1.0, 1.0), True),   # ProfileToneCurve: straight line, no extra contrast
         (50941, "I", 1, 0, True),                      # ProfileEmbedPolicy: allow copying
     ]
@@ -1199,7 +1361,7 @@ def write_dng(out: Path, path: Path, st: Settings, metadata=None, mosaic: bool =
         tags.append((700, "B", len(xmp), xmp, True))   # XMP packet (film, roll, frame...)
 
     common = dict(subfiletype=0, metadata=None, tile=(256, 256), compression="jpeg",
-                  software="SimpleNeg (NegPy engine)")
+                  software="DumbConvert (NegPy engine)")
     if mosaic:
         h, w = linear.shape[0] // 2 * 2, linear.shape[1] // 2 * 2    # whole 2x2 pattern cells
         lin = linear[:h, :w]
@@ -1379,26 +1541,71 @@ def view_from_raw(grid: np.ndarray, x: float, y: float) -> tuple[float, float]:
     return CoordinateMapping.map_raw_to_viewport(x, y, grid)
 
 
-def roll_white_balance(paths: list[Path], progress=None) -> tuple | None:
-    """One white balance for a roll's camera RAWs: the median of their as-shot ones (R, 1, B over
-    green). None when the roll has no camera RAWs (a scanner's TIFFs carry their own balance).
-    `progress(done, total)` is called as it goes, with the files read so far."""
+_as_shot: dict[str, tuple | None] = {}
+
+
+def as_shot_white_balance(path: Path) -> tuple | None:
+    """A camera RAW's as-shot white balance (R, 1, B over green); None for anything else. Read once per
+    file: rawpy unpacks the whole raw to give it, which takes a second on a compressed X-Trans file."""
+    try:
+        key = source_hash(path)
+    except OSError:
+        return None
+    if key in _as_shot:
+        return _as_shot[key]
     import rawpy
-    found = []
-    for i, p in enumerate(paths):
-        if progress:
-            progress(i, len(paths))
-        try:
-            with rawpy.imread(str(p)) as raw:
-                wb = [float(v) for v in raw.camera_whitebalance[:3]]
-        except Exception:
-            continue
+    found = None
+    try:
+        with rawpy.imread(str(path)) as raw:
+            wb = [float(v) for v in raw.camera_whitebalance[:3]]
         if wb[1] > 0 and wb[0] > 0 and wb[2] > 0:
-            found.append((wb[0] / wb[1], 1.0, wb[2] / wb[1]))
+            found = (wb[0] / wb[1], 1.0, wb[2] / wb[1])
+    except Exception:
+        pass
+    _as_shot[key] = found
+    return found
+
+
+def median_white_balance(found: list) -> tuple | None:
+    """The roll's one white balance from its frames' as-shot ones (None entries skipped)."""
+    found = [wb for wb in found if wb is not None]
     if not found:
         return None
     m = np.median(np.array(found), axis=0)
     return (round(float(m[0]), 4), 1.0, round(float(m[2]), 4))
+
+
+def roll_white_balance(paths: list[Path], progress=None) -> tuple | None:
+    """One white balance for a roll's camera RAWs: the median of their as-shot ones (R, 1, B over
+    green). None when the roll has no camera RAWs (a scanner's TIFFs carry their own balance).
+    `progress(done, total)` is called as it goes, with the files read so far."""
+    found = []
+    for i, p in enumerate(paths):
+        if progress:
+            progress(i, len(paths))
+        found.append(as_shot_white_balance(p))
+    return median_white_balance(found)
+
+
+def negative_preview(path: Path, st: Settings, long_edge: int) -> np.ndarray | None:
+    """What a frame shows before it is converted: the negative, turned like the frame. From the preview
+    a camera stores in its RAW (no raw decode); a scan with none shows the scan itself (original_preview).
+    None when neither can be read."""
+    from negpy.infrastructure.loaders.factory import loader_factory
+    from negpy.kernel.image.logic import apply_geometry_orientation
+    try:
+        im = loader_factory.load_bounded_preview(str(path), long_edge, fast_only=True)
+    except Exception:
+        im = None
+    if im is not None:
+        img = np.asarray(im.convert("RGB"), dtype=np.uint8)
+        return np.ascontiguousarray(apply_geometry_orientation(img, st.rotation % 4, st.mirror, False))
+    try:
+        return original_preview(path, st, long_edge)
+    except Exception:
+        return None
+    finally:
+        _processor().release_source_cache()       # the scan it decoded: the conversion decodes its own
 
 
 _roll_pool = None
@@ -1468,7 +1675,7 @@ OTHER_STOCKS = [
 
 
 def film_stocks() -> list[dict]:
-    """NegPy's film catalogue, negatives only (what SimpleNeg converts), sorted by name; the two
+    """NegPy's film catalogue, negatives only (what DumbConvert converts), sorted by name; the two
     "Other …" entries come last."""
     data = json.loads((_GEAR_DIR / "film_stocks.json").read_text())
     stocks = [d for d in data if d.get("colorType") in ("ColorNegative", "B&W Negative")]
@@ -1531,6 +1738,23 @@ def crosstalk_for_stock(stock: dict) -> str:
             if hit and len(w) > best_len:
                 best, best_len = name, len(w)
     return best
+
+
+def neutral_develop(stock: dict | None) -> bool:
+    """Whether a film develops as Neutral whatever the preference: B&W film (the Develop presets are
+    colour only) and cinema film, whose flat, calm print is the look people shoot it for: CineStill,
+    Kodak Vision3 and its respools, Lomography Cine200."""
+    if stock is None:
+        return False
+    if stock.get("colorType") == "B&W Negative":
+        return True
+    name = f"{stock.get('displayName', '')} {stock.get('stockName', '')}".lower()
+    return "cine" in name or "vision3" in name or any(r in name for r in CINE_RESPOOLERS)
+
+
+def develop_for_stock(stock: dict | None, preferred: str) -> str:
+    """The Develop preset a frame of this film starts on."""
+    return "neutral" if neutral_develop(stock) else preferred
 
 
 def settings_for_stock(st: Settings, stock: dict | None) -> None:
@@ -1685,18 +1909,19 @@ def auto_straighten(path: Path, st: Settings) -> float | None:
     return float(np.clip(skew.fine_rotation, -45, 45))
 
 
-def auto_level(path: Path, st: Settings) -> float | None:
+def auto_level(path: Path, st: Settings, long_edge: int = 1200, gpu: bool = False) -> float | None:
     """The angle Auto crop levels a tilted scan by, so no light around the film is left in the
     corners; None when the frame is straight already or its edges cannot be trusted.
 
     Stricter than auto_straighten: it is applied without anyone watching, so NegPy must have
-    found the film's own frame, not a line inside the picture.
+    found the film's own frame, not a line inside the picture. The edges need no look: it measures
+    the plain conversion. `gpu` with the viewer's size reuses the viewer's decode on the card.
     """
     from negpy.features.geometry.skew import trusted_frame_skew
 
     trial = st.copy()
-    trial.fine_rotation = 0.0
-    img = preview(path, trial, 1200, uncropped=True).astype(np.float32) / 255.0
+    trial.fine_rotation, trial.develop = 0.0, "neutral"
+    img = preview(path, trial, long_edge, uncropped=True, gpu=gpu).astype(np.float32) / 255.0
     skew = trusted_frame_skew(img, fit_keystone=False)
     if skew is None or skew.confidence < 0.3:
         return None

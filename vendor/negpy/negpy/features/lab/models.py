@@ -7,6 +7,9 @@ class SharpenMethod(StrEnum):
     RL = "rl"
 
 
+CURVE_KNOTS = 33      # points per channel curve, at 0, 1/32, ... 1 of the encoded scale
+
+
 @dataclass(frozen=True)
 class LabConfig:
     """
@@ -44,11 +47,33 @@ class LabConfig:
     # White balance on the positive, like a raw converter's Temp and Tint (-1..1, logic.apply_wb)
     wb_temp: float = 0.0
     wb_tint: float = 0.0
+    # Film finish on the positive (logic.apply_film_finish), each 0..1, 0 = off: bright colours fade toward
+    # white (film_rolloff), deep shadows hold less colour (film_shadow_chroma), strong colours compress
+    # (film_chroma_knee) and subtle colours gain (film_chroma_lift), the way a colour print renders them.
+    film_rolloff: float = 0.0
+    film_shadow_chroma: float = 0.0
+    film_chroma_knee: float = 0.0
+    film_chroma_lift: float = 0.0
+    # Channel curves on the finished positive (logic.apply_channel_curves): CURVE_KNOTS values per channel
+    # (R, then G, then B) on the encoded 0..1 scale, evenly spaced; empty = off. Applied last.
+    channel_curves: tuple = ()
 
     def __post_init__(self) -> None:
         for name in ("hsl_hue", "hsl_saturation", "hsl_luminance"):
             values = tuple(float(v) for v in getattr(self, name))
             object.__setattr__(self, name, (values + (0.0,) * 8)[:8])
+        curves = tuple(float(v) for v in self.channel_curves)
+        object.__setattr__(self, "channel_curves", curves if len(curves) == 3 * CURVE_KNOTS else ())
+
+
+def film_finish_active(lab: "LabConfig") -> bool:
+    """The film finish changes the picture."""
+    return any((lab.film_rolloff, lab.film_shadow_chroma, lab.film_chroma_knee, lab.film_chroma_lift))
+
+
+def channel_curves_active(lab: "LabConfig") -> bool:
+    """The channel curves change the picture."""
+    return bool(lab.channel_curves)
 
 
 def hsl_active(lab: "LabConfig") -> bool:

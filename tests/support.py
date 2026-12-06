@@ -33,10 +33,10 @@ def _isolated_settings(*_args, **_kwargs):
     return QSettings(_INI, QSettings.IniFormat)
 
 
-from simpleneg import app, engine, exif_panel, keys  # noqa: E402, F401  (engine: for the tests)
+from dumbconvert import app, engine, exif_panel, keys  # noqa: E402, F401  (engine: for the tests)
 
 for _module in (app, keys, exif_panel):
-    _module.QSettings = _isolated_settings
+    _module.settings = _isolated_settings
 app.MainWindow._recovery_path = staticmethod(lambda: TMP / "recovery.json")
 
 qapp = QApplication.instance() or QApplication([])
@@ -147,7 +147,8 @@ def idle(win, timeout: float = 120.0) -> bool:
     while time.time() < end:
         qapp.processEvents()
         busy = (win.preview_busy or win.render_timer.isActive() or win._settle_timer.isActive()
-                or win.pool.activeThreadCount() or win.preview_pool.activeThreadCount())
+                or win.pool.activeThreadCount() or win.preview_pool.activeThreadCount()
+                or win._reveal_timer.isActive() or win._fade_timer.isActive())
         calm = 0 if busy else calm + 1
         if calm >= 10:
             return True

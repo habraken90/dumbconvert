@@ -6,7 +6,7 @@ from PySide6.QtCore import QLocale, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
-from simpleneg.app import LabeledSlider
+from dumbconvert.app import LabeledSlider
 
 
 class StraightenTest(unittest.TestCase):

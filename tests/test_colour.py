@@ -56,9 +56,16 @@ def _layout(measured: dict) -> str:
 
 
 class ColourRegressionTest(unittest.TestCase):
+    """The conversion itself, before the auto curves (tests/test_curves.py covers those)."""
+
     @classmethod
     def setUpClass(cls):
-        cls.measured = {case: patch_colours(*args) for case, args in CASES.items()}
+        from dumbconvert import curves
+        was, curves.ENABLED = curves.ENABLED, False
+        try:
+            cls.measured = {case: patch_colours(*args) for case, args in CASES.items()}
+        finally:
+            curves.ENABLED = was
         if UPDATE:
             GOLDEN.parent.mkdir(exist_ok=True)
             GOLDEN.write_text(_layout(cls.measured))

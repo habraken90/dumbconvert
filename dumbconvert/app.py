@@ -27,12 +27,13 @@ Key ideas for learning Qt:
 import os
 import sys
 from collections import OrderedDict
+import time
 import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import Property, QEasingCurve, QEvent, QVariantAnimation, QItemSelectionModel, QPropertyAnimation, QSettings, QObject, QPoint, QPointF, QRect, QRectF, QRunnable, QSize, QSizeF, Qt, QThreadPool, QTimer, QUrl, Signal
+from PySide6.QtCore import Property, QEasingCurve, QEvent, QVariantAnimation, QItemSelectionModel, QPropertyAnimation, QObject, QPoint, QPointF, QRect, QRectF, QRunnable, QSize, QSizeF, Qt, QThreadPool, QTimer, QUrl, Signal
 from PySide6.QtGui import (QBrush, QColor, QCursor, QDesktopServices, QFont, QFontDatabase, QFontMetrics, QIcon, QImage, QKeySequence, QLinearGradient,
                            QRadialGradient,
                            QPainter, QPainterPath, QPen, QPolygonF,
@@ -44,10 +45,16 @@ from PySide6.QtWidgets import (
     QStyledItemDelegate, QToolButton, QToolTip, QVBoxLayout, QWidget,
 )
 
-from . import engine, exif_panel, keys, pro
+from . import engine, exif_panel, keys, pro, settings
 
 APP_NAME = "DumbConvert"
-PREVIEW_SIZE = 1600   # long edge of the live preview
+PREVIEW_SIZE = 1600   # least long edge of the live preview
+PREVIEW_MAX = 3200    # most: the preview is rendered at the picture area's own pixels (two per point on a Retina
+                      # screen), so it is drawn one to one instead of stretched soft
+PREVIEW_STEP = 100    # its size moves in these steps, so a slightly resized window keeps its render
+PREVIEW_MOVING = 1600  # on the graphics card while a slider or the crop moves, on a screen whose picture is larger
+PREVIEW_MOVING_MAX = 2400  # ...than this; up to it a drag renders at the sharp size: a change of size decodes
+                           # the scan again and uploads it to the card again, far slower than the larger render
 PREVIEW_DRAFT = 800   # while a slider is moving: ~3x faster, replaced by a full render on pause
 # Priority in the worker pool for work someone is waiting for on screen (healing a click, a crop,
 # white balance), ahead of the thumbnails of a roll that is still loading
@@ -56,6 +63,8 @@ THUMB_SIZE = 108     # filmstrip thumbnails: fit in THUMB_SIZE x THUMB_H
 THUMB_H = 72
 ROLL_AXIS_TRUST = 0.5   # a frame takes the roll's grey reference when it trusts the roll at least this much
 GRID_RENDER = 480    # Grid view: the long side its pictures are kept at (thumbnails render this size)
+REVEAL_GAP_MS = 45   # loading: converted frames turn from their negative one after another, this far apart
+REVEAL_FADE_MS = 420  # ...each crossfading from the negative this long
 GRID_CELL = (150, 360, 230)   # Grid view: smallest, largest and first cell width, px
 LEFT_W, RIGHT_W = 272, 336
 SCROLL_ROOM = 10     # kept beside the right column's panels for its scrollbar   # the rolls column and the controls column: slim, so the photo gets the room
@@ -82,6 +91,11 @@ class Photo:
     settings: engine.Settings = field(default_factory=engine.Settings)
     item: QListWidgetItem | None = None    # only while its group is on screen
     thumb: np.ndarray | None = None
+    neg: np.ndarray | None = None   # the negative (the camera's own preview), shown until its conversion is
+    shown: bool = False       # revealed: its conversion is on the filmstrip (frames turn in order on loading)
+    fade: float = 1.0         # 0 .. 1 while the filmstrip picture crossfades from `prev` to `thumb`
+    prev: np.ndarray | None = None  # what it crossfades from (None: the empty placeholder)
+    fade_next: bool = False   # the next conversion crossfades in (the roll's analysis changed it)
     ok: bool = False          # first render succeeded
     note: str | None = None   # a warning about the scan itself (engine.scan_note); None = not checked yet
     failed: bool = False
@@ -107,12 +121,15 @@ class Group:
     date: str = ""            # "2024", "2024-06" or "2024-06-21"
     location: str = ""        # GPS coordinates "lat, lon" for the whole roll
     location_label: str = ""  # the place picked in the search, shown instead of the numbers
-    push_pull: int = 0        # stops: -3 .. +3
+    push_pull: int = 0        # stops: -3 .. +3; no control any more, kept from older sessions (EI in metadata)
     analyzed: bool = False
     analyzing: bool = False
     progress: float = 0.0     # 0 .. 1 while analysing
     analysis_id: int = 0      # the analysis that counts: a newer one cancels the one running
     outliers: int = 0
+    wb_pending: bool = False  # loading: its frames wait for the roll's white balance before converting
+    wb_read: dict = field(default_factory=dict)   # photo -> as-shot white balance, read so far
+    revealed_all: bool = False  # every frame has turned from negative to converted
     card: "RollCard | None" = None
 
     @property
@@ -220,22 +237,22 @@ class RollProgress(QWidget):
             self.waiting = False
             self.bar.show()
 
-    def show_progress(self, name: str, frac: float):
+    def show_progress(self, name: str, frac: float, text: str = ""):
         self._hide.stop()
         if self.waiting:
             self._working()
             self.hide()
         frac = min(max(frac, 0.0), 1.0)
-        self.label.setText(f"{name}: analysing…  {round(frac * 100)} %")
+        self.label.setText(text or f"{name}: analysing…  {round(frac * 100)} %")
         if not self.isVisible():
             self._anim.stop()
             self._set_drawn(0.0)
             self._appear()
         self._glide(frac)
 
-    def show_done(self, name: str):
+    def show_done(self, name: str, text: str = "roll analysed"):
         self._working()
-        self.label.setText(f"{name}: roll analysed")
+        self.label.setText(f"{name}: {text}")
         self._glide(1.0)
         self._appear()
         self._hide.start()
@@ -363,6 +380,8 @@ class AnalysisCancelled(Exception):
 
 class WorkerSignals(QObject):
     thumb = Signal(object, object)          # (photo, uint8 array or "ERROR: ...")
+    negative = Signal(object, object)       # (photo, the negative as a uint8 array, or None)
+    as_shot = Signal(object, object)        # (photo, its as-shot white balance or None)
     uv = Signal(object, object, object)     # (photo, geometry key, uv grid): click -> raw scan position
     hires = Signal(object, object, object)  # (photo, settings key, full-resolution array): for zooming in
     preview = Signal(object, object, int)   # (photo, uint8 array or "ERROR: ...", request id)
@@ -391,7 +410,10 @@ class Job(QRunnable):
         except Exception as exc:
             traceback.print_exc()
             result = f"ERROR: {exc}"
-        self.emit(result)
+        try:
+            self.emit(result)
+        except RuntimeError:              # the window went away while this ran (quitting): nobody to tell
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -635,11 +657,11 @@ def button(text: str, slot=None, name: str = "") -> QPushButton:
 
 # Preferences: the few choices that outlive a session (the Settings tab). Stored by macOS in
 # ~/Library/Preferences, next to the key bindings and the camera / lens presets.
-PREF_DEFAULTS = {"gpu": True, "border": True, "border_px": 80, "sync": "", "auto_crop_new": False, "scan_warnings": True, "flat_field": "", "light": "white", "export": "", "sheet": "", "accent": "purple", "pro": False, "vintage": False}
+PREF_DEFAULTS = {"gpu": True, "border": True, "border_px": 80, "sync": "", "copy": "", "auto_crop_new": False, "scan_warnings": True, "flat_field": "", "light": "white", "export": "", "sheet": "", "accent": "purple", "pro": False, "vintage": False, "develop": "neutral"}
 
 
 def pref(key: str):
-    v = QSettings("SimpleNeg", "SimpleNeg").value("pref/" + key, PREF_DEFAULTS[key])
+    v = settings().value("pref/" + key, PREF_DEFAULTS[key])
     if isinstance(PREF_DEFAULTS[key], bool):       # stored as text: "true" / "false"
         return v if isinstance(v, bool) else str(v).lower() == "true"
     if isinstance(PREF_DEFAULTS[key], int):
@@ -651,7 +673,7 @@ def pref(key: str):
 
 
 def set_pref(key: str, value):
-    QSettings("SimpleNeg", "SimpleNeg").setValue("pref/" + key, value)
+    settings().setValue("pref/" + key, value)
 
 
 class GearButton(FadeButton):
@@ -1091,12 +1113,14 @@ SYNC_GROUPS = {
     "tone": ("Highlights and shadows", ("highlight_tone", "shadow_tone")),
     "refine": ("Sharpen, colour noise, glow", ("sharpen", "color_noise", "glow")),
     "paper": ("Print look", ("paper",)),
+    "develop": ("Develop (Neutral, DC Conversion, DC Conversion + Grade)", ("develop",)),
     "points": ("Whites and blacks", ("white_point", "black_point")),
     "mixer": ("Colour mixer", ("hsl_hue", "hsl_saturation", "hsl_luminance")),
+    "split": ("Split toning", ("split_highlights", "split_shadows")),
     "framing": ("Crop and rotation", ("rotation", "mirror", "fine_rotation", "crop", "auto_crop")),
     "samplers": ("Colour samplers", ()),      # Pro toolbar: the frame's samplers, not an edit
 }
-SYNC_DEFAULT = ["exposure", "saturation", "colour", "tone", "refine", "points", "mixer", "paper"]    # framing differs frame to frame
+SYNC_DEFAULT = ["exposure", "saturation", "colour", "tone", "refine", "points", "mixer", "split", "paper", "develop"]    # framing differs frame to frame
 
 
 class Switch(QPushButton):
@@ -1241,38 +1265,6 @@ def from_number(control, n: float) -> float:
     return control.origin + n * control.step
 
 
-class WheelSteps:
-    """Two-finger scrolling or a mouse wheel as slider steps: the way the fingers move (a fader
-    goes up with them whatever the system's scroll direction), and a step only after a steady
-    amount of movement, so a swipe does not run the slider away."""
-
-    PX_PER_STEP = 24.0        # trackpad: pixels of finger travel per step
-    ANGLE_PER_STEP = 120.0    # mouse wheel: one notch
-
-    def __init__(self):
-        self._acc = 0.0
-
-    @staticmethod
-    def dominant(e) -> str:
-        d = e.pixelDelta() if not e.pixelDelta().isNull() else e.angleDelta()
-        return "x" if abs(d.x()) > abs(d.y()) else "y"
-
-    def steps(self, e, axis: str) -> int:
-        """Whole steps from this event along `axis`: + is fingers up (y) or to the right (x)."""
-        px = e.pixelDelta()
-        trackpad = not px.isNull()
-        d = px if trackpad else e.angleDelta()
-        v = float(d.y() if axis == "y" else -d.x())        # Qt: + is up, and left
-        if e.inverted():                                   # natural scrolling: the content follows the fingers
-            v = -v
-        if v * self._acc < 0:
-            self._acc = 0.0                                # turned back: start the new way afresh
-        self._acc += v / (self.PX_PER_STEP if trackpad else self.ANGLE_PER_STEP)
-        n = int(self._acc + (1e-6 if self._acc > 0 else -1e-6))
-        self._acc -= n
-        return n
-
-
 class LineSlider(QWidget):
     """One control as a thin horizontal line: its name, the line with a small marker, the value.
 
@@ -1291,6 +1283,7 @@ class LineSlider(QWidget):
         self.origin = lo if unipolar else 0.0          # where the filled part starts
         self._minus, self._plus = minus, plus          # "" = the text colour of the theme in use
         self.gradient: list | None = None              # a colour track, left to right (the colour mixer)
+        self.text_for = None                           # value -> its own text ("Off"), or None for the number
         self._value = default
         self._drag = False
         self._hover = False
@@ -1356,6 +1349,7 @@ class LineSlider(QWidget):
         # the value: "+ 20", "– 44", "0"
         n = self.number()
         text = f"{n}" if self.unipolar else f"+ {n}" if n > 0 else f"– {-n}" if n < 0 else "0"
+        text = (self.text_for and self.text_for(self._value)) or text
         p.setPen(QColor(COLORS["text"] if moved else COLORS["muted"]))
         if not self._typing:
             p.drawText(QRectF(self.width() - self.VALUE_W - 6, 0, self.VALUE_W + 6, h), Qt.AlignVCenter | Qt.AlignRight, text)
@@ -1413,18 +1407,6 @@ class LineSlider(QWidget):
     def mouseDoubleClickEvent(self, e):
         self._drag = False
         self.reset()
-
-    def wheelEvent(self, e):
-        """Hover and swipe sideways: the slider follows the fingers a step at a time. A vertical
-        swipe goes on to the panel, which scrolls."""
-        if WheelSteps.dominant(e) != "x":
-            e.ignore()
-            return
-        if not hasattr(self, "_wheel"):
-            self._wheel = WheelSteps()
-        n = self._wheel.steps(e, "x")
-        if n:
-            self._set(self._value + n * self.step, emit=True)
 
 
 Switch._paint_checkbox = _switch_checkbox
@@ -1694,17 +1676,6 @@ class FaderTrack(QWidget):
 
     def mouseDoubleClickEvent(self, e):
         self.fader._set(self.fader.default, emit=True)
-
-    def wheelEvent(self, e):
-        """Hover and scroll up or down: the fader follows the fingers, a step at a time."""
-        if WheelSteps.dominant(e) != "y":
-            e.ignore()
-            return
-        if not hasattr(self, "_wheel"):
-            self._wheel = WheelSteps()
-        n = self._wheel.steps(e, "y")
-        if n:
-            self.fader.set_steps(self.fader.steps() + n)
 
 
 class Stepper(QWidget):
@@ -2113,6 +2084,25 @@ class TickSlider(QSlider):
 
 
 # The colour mixer's bands, in NegPy's order (engine Settings.hsl_*), with the colour each dot shows
+def split_gradient(stops: int = 33) -> list:
+    """A split-toning slider's track: grey at its left end (no tint), then each hue it picks at that
+    point (engine.split_hue, CIELAB), drawn at one lightness and chroma so no colour looks louder."""
+    import numpy as np
+    out = [QColor("#8a8f96")]
+    for t in np.linspace(0.0, 1.0, stops):
+        h = np.radians(engine.split_hue(t))
+        L, a, b = 66.0, 42.0 * np.cos(h), 42.0 * np.sin(h)
+        fy = (L + 16) / 116
+        f = np.array([fy + a / 500, fy, fy - b / 200])
+        xyz = np.where(f > 6 / 29, f ** 3, 3 * (6 / 29) ** 2 * (f - 4 / 29)) * np.array([0.95047, 1.0, 1.08883])
+        rgb = np.array([[3.2404542, -1.5371385, -0.4985314], [-0.9692660, 1.8760108, 0.0415560],
+                        [0.0556434, -0.2040259, 1.0572252]]) @ xyz
+        rgb = np.clip(rgb, 0.0, 1.0)
+        srgb = np.where(rgb <= 0.0031308, 12.92 * rgb, 1.055 * rgb ** (1 / 2.4) - 0.055)
+        out.append(QColor(*(int(round(255 * v)) for v in srgb)))
+    return out
+
+
 HSL_BANDS = (("Red", "#e5484d"), ("Orange", "#ee8a3c"), ("Yellow", "#e6c548"), ("Green", "#4fae5f"),
              ("Aqua", "#3fb4c2"), ("Blue", "#4677d8"), ("Purple", "#8d5fd3"), ("Magenta", "#d4459c"))
 
@@ -2705,22 +2695,18 @@ class SelectOnFocus(QObject):
 
 
 class WheelGuard(QObject):
-    """Scrolling a panel scrolls the panel. A dropdown, number field or slider under the pointer
-    would take the wheel and change its value (a roll's film stock, its development) on the way
-    past; inside a scroll area the wheel goes to the area instead. A focused field or slider
-    still takes it: it was clicked first. The app's own faders keep their wheel."""
+    """The wheel and two-finger scrolling never change a value: a dropdown, number field or slider
+    under the pointer passes them on to the scroll area around it, so the panel scrolls. Values
+    change by a drag, a click on the arrows, typing or a key."""
 
     def eventFilter(self, obj, e):
         if e.type() != QEvent.Wheel or not isinstance(obj, (QComboBox, QAbstractSpinBox, QSlider)):
             return False
-        if not isinstance(obj, QComboBox) and obj.hasFocus():
-            return False
         w = obj.parentWidget()
         while w is not None and not isinstance(w, QScrollArea):
             w = w.parentWidget()
-        if w is None:
-            return False
-        QApplication.sendEvent(w.verticalScrollBar(), e)
+        if w is not None:
+            QApplication.sendEvent(w.verticalScrollBar(), e)
         return True
 
 
@@ -3240,7 +3226,7 @@ class PreviewLabel(QLabel):
         """The white border's width as a fraction of the picture's long side; 0 while it is not shown.
         Cropping: room for it around the whole scan, where it lies around the crop frame."""
         if self.crop_mode:
-            return self.border_whole
+            return 0.0                            # cropping shows the frame alone, never the border
         return self.border if self.border > 0 else 0.0
 
     def image_rect(self) -> QRectF:
@@ -3311,12 +3297,6 @@ class PreviewLabel(QLabel):
             p.fillRect(QRectF(r.left(), c.bottom(), r.width(), r.bottom() - c.bottom()), shade)
             p.fillRect(QRectF(r.left(), c.top(), c.left() - r.left(), c.height()), shade)
             p.fillRect(QRectF(c.right(), c.top(), r.right() - c.right(), c.height()), shade)
-            if self.border_whole > 0:             # the white border around the frame, as it will export
-                b = round(self.border_whole * max(r.width(), r.height()))
-                band = QPainterPath()
-                band.addRect(c.adjusted(-b, -b, b, b))
-                band.addRect(c)                   # odd-even fill: only the band between the two
-                p.fillPath(band, QColor("#ffffff"))
             p.setRenderHint(QPainter.Antialiasing, False)
             p.setPen(QPen(QColor(255, 255, 255, 60), 1))      # thirds, to compose by
             for i in (1, 2):
@@ -4009,6 +3989,8 @@ class MainWindow(QMainWindow):
         "shadow_tone": "The dark parts: right opens up detail in the shadows, left deepens them",
         "temp": "White balance like a raw file's: cooler (blue) ← → warmer (amber)",
         "tint": "White balance like a raw file's: green ← → magenta",
+        "split_highlights": "The colour that tints the bright parts: pick a hue along the line, far left for none",
+        "split_shadows": "The colour that tints the dark parts: pick a hue along the line, far left for none",
         "glow": "A soft glow around bright areas, like the soft focus of a minilab scan",
         "sharpen": "How crisp fine detail is. Double-click to go back to the default",
         "color_noise": "Smooths coloured speckle in the grain. More can wash out fine colour detail",
@@ -4056,6 +4038,8 @@ class MainWindow(QMainWindow):
 
         self.signals = WorkerSignals()
         self.signals.thumb.connect(self.on_thumb)
+        self.signals.negative.connect(self.on_negative)
+        self.signals.as_shot.connect(self.on_as_shot)
         self.signals.uv.connect(self.on_uv)
         self.signals.hires.connect(self.on_hires)
         self.zoom_pool = QThreadPool()                # full-resolution renders for zooming, one at a time
@@ -4067,8 +4051,14 @@ class MainWindow(QMainWindow):
         self._detail: "OrderedDict" = OrderedDict()
         self._hires_busy = False
         self._hires_bg = False                        # the render under way was started ahead of a zoom
+        self._edit_streak, self._last_edit = 0, 0.0   # edits in a row (closer than MOVING_GAP): more than one is a drag
+        self._await_frame = (None, 0.0)               # (frame, since): Auto crop switched on, its frame not known yet
+        self._frame_timer = QTimer(singleShot=True, interval=int(self.FRAME_WAIT * 1000) + 50)
+        self._frame_timer.timeout.connect(self.request_preview)
         self._prefetch_timer = QTimer(singleShot=True, interval=self.PREFETCH_MS)
         self._prefetch_timer.timeout.connect(self._prefetch_detail)
+        self._resize_timer = QTimer(singleShot=True, interval=300)   # a window resize: re-render when it outgrew the preview
+        self._resize_timer.timeout.connect(self._preview_resized)
         self._src_long: dict = {}                     # scan size per file (to know where 100% is)
         self.heal_size = 24.0                     # brush diameter, px at NegPy's 1600 px reference
         self._uv = None                           # (photo, geometry key, grid) for mapping clicks
@@ -4133,6 +4123,11 @@ class MainWindow(QMainWindow):
         self._thumb_timer.timeout.connect(self._flush_thumbs)
         self._thumb_busy: set = set()             # frames whose thumbnail is rendering
         self._thumb_again: set = set()            # ...and changed meanwhile
+        self._thumb_wait: set = set()             # ...waiting for their roll's white balance
+        self._contrast_busy: set = set()          # frames measured for Contrast in the background
+        self._fading: dict = {}                   # frames crossfading -> (start time, old pixmap, new pixmap)
+        self._fade_timer = QTimer(self, interval=16, timeout=self._fade_tick)
+        self._reveal_timer = QTimer(self, singleShot=True, interval=REVEAL_GAP_MS, timeout=self._reveal_tick)
         self._pending_full = False
         self._dirty_thumbs: set = set()
         self._thumb_timer = QTimer(singleShot=True, interval=600)
@@ -4164,6 +4159,7 @@ class MainWindow(QMainWindow):
         self._straighten_timer = QTimer(singleShot=True, interval=250)   # real render once dragging pauses
         self._straighten_timer.timeout.connect(self.request_preview)
         self._clipboard: engine.Settings | None = None
+        self._clipboard_samplers: list = []
         self._fullscreen = False
         self._was_maximized = False
         self._recovery_on = True                      # off while another running window owns the file
@@ -4632,30 +4628,37 @@ class MainWindow(QMainWindow):
         self.toolbar = QWidget()
         tb = FlowLayout(self.toolbar, spacing=6)
         copy_btn = button("Copy", self.copy_settings, "tool")
-        copy_btn.setToolTip(f"Copy this frame's adjustments ({keys.MOD}+C), to paste on other frames")
+        copy_btn.setToolTip(f"Copy this frame's adjustments ({keys.MOD}+C), to paste on other frames "
+                            "(the arrow beside it picks which)")
+        self.copy_btn = copy_btn
         self.paste_btn = button("Paste", self.paste_settings, "tool")
-        self.paste_btn.setToolTip("Paste the copied adjustments on the selected frames (crop and rotation stay)")
+        self.paste_btn.setToolTip("Paste the copied adjustments on the selected frames: what Copy's options tick")
         self.sync_btn = button("Sync", self.sync_roll, "tool")
         self._tip(self.sync_btn, "Sync Roll: send this frame's edits to every frame of the group (the arrow beside it picks which)",
                   "sync_roll")
-        # Sync and its options are one split button: an outline holds both, the ▾ opens the choices
-        self.sync_gear = IconButton(_icon_more, None, self._sync_choices, "Sync options: choose what Sync Roll sends")
-        self.sync_gear.setObjectName("syncMore")
-        self.sync_gear.setMinimumHeight(0)
-        self.sync_gear.setFixedWidth(18)
-        self.sync_gear.scale = 0.75
-        self.sync_btn.setObjectName("syncMain")
-        sync_split = QFrame()
-        sync_split.setObjectName("syncSplit")
-        split_row = QHBoxLayout(sync_split)
-        split_row.setContentsMargins(0, 0, 0, 0)
-        split_row.setSpacing(0)
-        split_row.addWidget(self.sync_btn)
-        split_div = QFrame()
-        split_div.setObjectName("toolDiv")
-        split_div.setFixedWidth(1)
-        split_row.addWidget(split_div)
-        split_row.addWidget(self.sync_gear)
+
+        def split_button(main: QPushButton, more, tip: str) -> tuple[QFrame, IconButton]:
+            """A button and its options as one: an outline holds both, the ▾ opens the choices."""
+            gear = IconButton(_icon_more, None, more, tip)
+            gear.setObjectName("syncMore")
+            gear.setMinimumHeight(0)
+            gear.setFixedWidth(18)
+            gear.scale = 0.75
+            main.setObjectName("syncMain")
+            frame = QFrame()
+            frame.setObjectName("syncSplit")
+            row = QHBoxLayout(frame)
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(0)
+            row.addWidget(main)
+            div = QFrame()
+            div.setObjectName("toolDiv")
+            div.setFixedWidth(1)
+            row.addWidget(div)
+            row.addWidget(gear)
+            return frame, gear
+        copy_split, self.copy_gear = split_button(copy_btn, self._copy_choices, "Copy options: choose what Copy and Paste carry")
+        sync_split, self.sync_gear = split_button(self.sync_btn, self._sync_choices, "Sync options: choose what Sync Roll sends")
         self.heal_btn = button("Heal", self.toggle_heal, "tool")
         self._tip(self.heal_btn, "Heal dust: click each speck to remove it; Alt+scroll changes the brush size", "heal")
         self.area_btn = button("Clean", self.toggle_heal_area, "tool")
@@ -4669,9 +4672,9 @@ class MainWindow(QMainWindow):
                         (reset_btn, _icon_reset)):
             b.setIcon(line_icon(draw))
             b.setIconSize(QSize(14, 14))
-        self._bar_btns = (copy_btn, self.paste_btn, self.sync_btn, self.sync_gear, self.heal_btn, self.area_btn,
+        self._bar_btns = (copy_btn, self.copy_gear, self.paste_btn, self.sync_btn, self.sync_gear, self.heal_btn, self.area_btn,
                           self.original_btn, reset_btn)
-        tb.addWidget(tool_plate([[copy_btn, self.paste_btn, sync_split],
+        tb.addWidget(tool_plate([[copy_split, self.paste_btn, sync_split],
                                  [self.heal_btn, self.area_btn], [self.original_btn], [reset_btn]]))
         # Pro toolbar (a switch in Settings): a strip above the photo, styled and hidden like the toolbar under it
         self.pro_bar = QWidget()
@@ -4821,6 +4824,22 @@ class MainWindow(QMainWindow):
 
         self.steppers: dict[str, Stepper] = {}
         p, lay = panel()                                  # all six faders, like a mixing desk
+        # on top: the Develop preset, the starting point the faders adjust (Neutral, DC Conversion, + Grade)
+        dev = QHBoxLayout()
+        dev.setSpacing(6)
+        dev_name = QLabel("Develop")
+        dev_name.setObjectName("rowLabel")
+        dev.addWidget(dev_name)
+        dev.addStretch(1)
+        self.develop_box = exif_panel.ChevronCombo()
+        for key, name in engine.DEVELOPS:
+            self.develop_box.addItem(name, key)
+        self.develop_box.setToolTip("Neutral is the plain conversion, DC Conversion balances each photo's colour and tone, "
+                                    "DC Conversion + Grade finishes it for export. Colour film only")
+        self.develop_box.setFocusPolicy(Qt.StrongFocus)
+        self.develop_box.activated.connect(self._on_develop)
+        dev.addWidget(self.develop_box)
+        lay.addLayout(dev)
         row = QHBoxLayout()
         row.setSpacing(0)
         for key, title, up, down in [("density", "D", "dens+", "dens-"), ("contrast", "Con", "con+", "con-"),
@@ -5064,20 +5083,21 @@ class MainWindow(QMainWindow):
         self.place_edit = exif_panel.LocationField("Location: search a place or paste GPS")
         self.place_edit.picked.connect(self.on_roll_place)
         self.place_edit.coords_typed.connect(self.on_roll_coords)
-        self.push_box = exif_panel.ChevronCombo()
-        for n in range(-3, 4):
-            self.push_box.addItem("Developed normally" if n == 0 else f"{'Pushed' if n > 0 else 'Pulled'} {abs(n)} stop{'s' if abs(n) > 1 else ''}", n)
-        self.push_box.setCurrentIndex(3)
-        self.push_box.activated.connect(lambda _: self.on_roll_meta(self.push_box))
+        self.roll_develop_box = exif_panel.ChevronCombo()   # the Develop preset of every frame in the roll
+        for key, name in engine.DEVELOPS:
+            self.roll_develop_box.addItem(f"Develop: {name}", key)
+        self.roll_develop_box.setToolTip("How every frame of the roll is developed: Neutral is the plain conversion, "
+                                         "DC Conversion balances each photo, DC Conversion + Grade finishes it for export")
+        self.roll_develop_box.activated.connect(lambda _: self._set_roll_develop(self.group, self.roll_develop_box.currentData()))
         self.roll_status = QLabel("")
         self.roll_status.setObjectName("hint")
         self.roll_status.setWordWrap(True)
         self.roll_status.hide()                       # kept for its text (tooltips, tests), not shown
-        for c in (self.stock_box, self.push_box):        # the column's width, not the longest film name
+        for c in (self.stock_box, self.roll_develop_box):   # the column's width, not the longest film name
             c.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
             c.setMinimumContentsLength(6)
-        for w in (self.stock_box, self.push_box, self.camera_edit, self.lens_edit, self.date_edit,
-                  self.place_edit):
+        for w in (self.stock_box, self.roll_develop_box, self.camera_edit, self.lens_edit,
+                  self.date_edit, self.place_edit):
             w.setMinimumWidth(0)
             lay.addWidget(w)
         for w in (self.camera_edit, self.lens_edit, self.place_edit):
@@ -5185,6 +5205,14 @@ class MainWindow(QMainWindow):
         self.pref_autocrop = switch("auto_crop_new")
         row(lay, "Auto crop", "Crops the border off new frames.", self.pref_autocrop,
             tip="Crop the film border away on every frame you add (and after Reset)")
+        self.pref_develop = exif_panel.ChevronCombo()
+        for key, name in engine.DEVELOPS:
+            self.pref_develop.addItem(name, key)
+        self.pref_develop.setCurrentIndex(max(self.pref_develop.findData(pref("develop")), 0))
+        self.pref_develop.setFocusPolicy(Qt.StrongFocus)
+        self.pref_develop.activated.connect(lambda _i: set_pref("develop", self.pref_develop.currentData() or "neutral"))
+        row(lay, "Develop", "How new frames are developed.", self.pref_develop,
+            tip="Neutral is the plain conversion, DC Conversion balances each photo, DC Conversion + Grade finishes it for export")
 
         # While working
         lay = section("While working")
@@ -5375,12 +5403,56 @@ class MainWindow(QMainWindow):
         line(light, "black_point", "Blacks", -1.0, 1.0)
         light.addStretch(1)
 
-        # Color: the mixer (a colour, then its hue, saturation, luminance) and the two casts
+        # Color: the white balance, split toning, then the mixer (a colour, then its hue, saturation, luminance)
         color = page()
+        # White balance, like Lightroom's Temp and Tint, with its dropper on the heading
+        self.wb_box = QWidget()                    # hidden for B&W, like the mixer
+        wbl = QVBoxLayout(self.wb_box)
+        wbl.setContentsMargins(0, 0, 0, 0)
+        wbl.setSpacing(2)
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        h = QLabel("WHITE BALANCE")
+        h.setObjectName("header")
+        row.addWidget(h)
+        row.addStretch(1)
+        self.temp_picker = IconButton(_icon_dropper, None, lambda: self.toggle_pick("temp"),
+                                      "Click something in the photo that should be grey or white")
+        self.temp_picker.setMinimumHeight(0)
+        self.temp_picker.setFixedSize(22, 18)
+        self.temp_picker.scale = 0.7
+        self.temp_picker.setStyleSheet("QPushButton { background: transparent; border: none; }")
+        row.addWidget(self.temp_picker)
+        wbl.addLayout(row)
+        wbl.addSpacing(2)
+        line(wbl, "temp", "Temp", -1.0, 1.0)
+        line(wbl, "tint", "Tint", -1.0, 1.0)
+        color.addWidget(self.wb_box)
+        self.sliders["temp"].gradient = [QColor("#4a7bd0"), QColor("#8a8f96"), QColor("#d9a640")]
+        self.sliders["tint"].gradient = [QColor("#4fa35c"), QColor("#8a8f96"), QColor("#c45aa8")]
+        # Split toning: one hue for the highlights, one for the shadows (hidden for B&W, like the mixer)
+        self.split_box = QWidget()
+        spl = QVBoxLayout(self.split_box)
+        spl.setContentsMargins(0, 0, 0, 0)
+        spl.setSpacing(2)
+        spl.addSpacing(10)
+        h = QLabel("SPLIT TONING")
+        h.setObjectName("header")
+        spl.addWidget(h)
+        spl.addSpacing(2)
+        line(spl, "split_highlights", "Highlights", 0.0, 1.0, unipolar=True)
+        line(spl, "split_shadows", "Shadows", 0.0, 1.0, unipolar=True)
+        for key in ("split_highlights", "split_shadows"):
+            f = self.sliders[key]
+            f.step = 0.01
+            f.gradient = split_gradient()
+            f.text_for = lambda v: "Off" if v <= 0 else None
+        color.addWidget(self.split_box)
         self.mixer = QWidget()
         mix = QVBoxLayout(self.mixer)
         mix.setContentsMargins(0, 0, 0, 0)
         mix.setSpacing(2)
+        mix.addSpacing(10)
         row = QHBoxLayout()
         row.setContentsMargins(0, 0, 0, 0)
         h = QLabel("MIXER")
@@ -5422,32 +5494,6 @@ class MainWindow(QMainWindow):
         self.bw_joke = BwJoke()                    # B&W film: nothing to mix, so a smile instead
         self.bw_joke.setVisible(False)
         color.addWidget(self.bw_joke)
-        # White balance, like Lightroom's Temp and Tint, with its dropper on the heading
-        self.wb_box = QWidget()                    # hidden for B&W, like the mixer
-        wbl = QVBoxLayout(self.wb_box)
-        wbl.setContentsMargins(0, 0, 0, 0)
-        wbl.setSpacing(2)
-        wbl.addSpacing(10)
-        row = QHBoxLayout()
-        row.setContentsMargins(0, 0, 0, 0)
-        h = QLabel("WHITE BALANCE")
-        h.setObjectName("header")
-        row.addWidget(h)
-        row.addStretch(1)
-        self.temp_picker = IconButton(_icon_dropper, None, lambda: self.toggle_pick("temp"),
-                                      "Click something in the photo that should be grey or white")
-        self.temp_picker.setMinimumHeight(0)
-        self.temp_picker.setFixedSize(22, 18)
-        self.temp_picker.scale = 0.7
-        self.temp_picker.setStyleSheet("QPushButton { background: transparent; border: none; }")
-        row.addWidget(self.temp_picker)
-        wbl.addLayout(row)
-        wbl.addSpacing(2)
-        line(wbl, "temp", "Temp", -1.0, 1.0)
-        line(wbl, "tint", "Tint", -1.0, 1.0)
-        color.addWidget(self.wb_box)
-        self.sliders["temp"].gradient = [QColor("#4a7bd0"), QColor("#8a8f96"), QColor("#d9a640")]
-        self.sliders["tint"].gradient = [QColor("#4fa35c"), QColor("#8a8f96"), QColor("#c45aa8")]
         color.addStretch(1)
 
         # Finish: detail, grain colour, glow
@@ -5507,6 +5553,27 @@ class MainWindow(QMainWindow):
     # minimum width *with* the column, or the window could never get narrow enough to hide it.
     LEFT_HIDE_BELOW = 1200
 
+    def _preview_size(self) -> int:
+        """The live preview's long edge: as many pixels as the picture takes on screen at fit."""
+        pv = self.preview
+        dpr = pv.devicePixelRatioF()
+        if pv.source:
+            r = pv.image_rect()
+            px = max(r.width(), r.height()) * dpr
+        else:
+            px = max(pv.width(), pv.height()) * dpr
+        size = int(-(-px // PREVIEW_STEP) * PREVIEW_STEP)
+        return int(min(max(size, PREVIEW_SIZE), PREVIEW_MAX))
+
+    def _preview_resized(self):
+        """The picture area changed size: render again when it now holds more pixels than the preview."""
+        p = self.current
+        if p is None or self.preview.zoom > 1.0:
+            return
+        shown = self._shown_key[1] if self._shown_key else 0
+        if self._preview_size() > shown:
+            self.request_preview()
+
     def _fit_left_column(self):
         """The rolls column only shows when there's room; ↑ / ↓ still switch rolls without it."""
         self.left.setVisible(bool(self.groups) and self.width() >= self.LEFT_HIDE_BELOW and not self._fullscreen)
@@ -5515,6 +5582,8 @@ class MainWindow(QMainWindow):
         super().resizeEvent(e)
         if hasattr(self, "left"):
             self._fit_left_column()
+        if hasattr(self, "_resize_timer"):
+            self._resize_timer.start()
 
     # ----- Adding / removing files -----------------------------------------
     def _overlay_side(self, e) -> str:
@@ -5612,9 +5681,12 @@ class MainWindow(QMainWindow):
         g.card.renamed.connect(lambda name, g=g: self.rename_group(g, name))
         g.card.remove.connect(lambda g=g: self.confirm_remove_group(g))
         self.cards_lay.insertWidget(self.cards_lay.count() - 1, g.card)
+        # a roll's frames convert once, on the roll's white balance (read from every file first)
+        g.wb_pending = g.kind == "roll" and bool(imgs)
         for f in imgs:
             self._add_photo(g, f)
         self._refresh_group_item(g)
+        self._show_roll_progress()
         self._fit_left_column()
         self.right_stack.setVisible(True)
         self.grid.setVisible(self.view_mode == "strip")
@@ -5628,10 +5700,11 @@ class MainWindow(QMainWindow):
         photo.settings.flat_field = self.flat_field
         photo.settings.light = pref("light")
         photo.settings.auto_crop = pref("auto_crop_new")
+        photo.settings.develop = engine.develop_for_stock(g.stock, pref("develop"))
         engine.settings_for_stock(photo.settings, g.stock)
         photo.history, photo.hindex = [photo.settings.copy()], 0     # the automatic conversion: where undo ends
         g.photos.append(photo)
-        self.render_thumb(photo)
+        self._start_loading(photo)
         if photo.settings.auto_crop:
             self.auto_level(photo, automatic=True)
 
@@ -5711,6 +5784,9 @@ class MainWindow(QMainWindow):
             self._uv = None
         self._dirty_thumbs -= gone
         self._thumb_again -= gone
+        self._thumb_wait -= gone
+        for ph in gone:
+            self._fading.pop(ph, None)
         self._pending_batch -= gone
         for ph in photos:
             ph.item = None
@@ -5774,6 +5850,7 @@ class MainWindow(QMainWindow):
         if g is self.group:
             self.current = None
             self.group, self.photos = None, []
+            self.zoom_pool.start(Job(engine.release_cache, lambda r: None))   # its full-resolution render goes too
             if self.groups:
                 self.show_group(self.groups[min(i, len(self.groups) - 1)])
             else:
@@ -5978,7 +6055,7 @@ class MainWindow(QMainWindow):
                     photo.history.append(photo.settings.copy())
                     photo.hindex = 1
                 g.photos.append(photo)
-                self.render_thumb(photo)
+                self._start_loading(photo)
             self._refresh_group_item(g)
             last = g
         if last:
@@ -6097,7 +6174,7 @@ class MainWindow(QMainWindow):
         self.lens_edit.set_value(g.lens)
         self.date_edit.set_iso(g.date)
         self.place_edit.setText(g.location_label or g.location)
-        self.push_box.setCurrentIndex(max(self.push_box.findData(g.push_pull), 0))
+        self._show_roll_develop(g)
         self._update_roll_status(g)
 
     def _update_roll_status(self, g: Group):
@@ -6130,9 +6207,8 @@ class MainWindow(QMainWindow):
         if g and g.kind == "roll":
             g.lens = self.lens_edit.text().strip()
             g.date = self.date_edit.iso()                 # the picker only gives real dates
-            g.push_pull = int(self.push_box.currentData() or 0)
             if widget is not None:
-                what = {self.lens_edit: "lens", self.date_edit: "date", self.push_box: "push / pull"}.get(widget, "roll details")
+                what = {self.lens_edit: "lens", self.date_edit: "date"}.get(widget, "roll details")
                 self._roll_saved(widget, what)
 
     def on_roll_place(self, label: str, lat: float, lon: float):
@@ -6176,9 +6252,15 @@ class MainWindow(QMainWindow):
         """A roll's film stock changed: its frames convert for that film, and the roll is measured again."""
         if stock_id == g.stock_id:
             return
+        was_neutral_film = engine.neutral_develop(g.stock)
         g.stock_id = stock_id
+        # cinema and B&W film develop as Neutral; leaving one goes back to the preferred preset
+        develop = ("neutral" if engine.neutral_develop(g.stock) else
+                   pref("develop") if was_neutral_film else None)
         for ph in g.photos:
             engine.settings_for_stock(ph.settings, g.stock)
+            if develop:
+                ph.settings.develop = develop
             self._commit_history(ph)
             self.render_thumb(ph)
         if self.current in g.photos:
@@ -6186,8 +6268,38 @@ class MainWindow(QMainWindow):
             self._sync_base = self.current.settings.copy()
             self.request_preview()
         self._refresh_group_item(g)
+        self._show_roll_develop(g)
         self.analyze_roll(g)   # a different film changes what is measured: a running analysis restarts
         self._refresh_stock_needed()
+
+    def _show_roll_develop(self, g: Group):
+        """The roll's Develop preset: the one most of its frames use."""
+        if g is None or g is not self.group or g.kind != "roll" or not g.photos:
+            return
+        counts = {}
+        for ph in g.photos:
+            counts[ph.settings.develop] = counts.get(ph.settings.develop, 0) + 1
+        self.roll_develop_box.setCurrentIndex(max(self.roll_develop_box.findData(max(counts, key=counts.get)), 0))
+        bw = bool(g.stock and g.stock.get("colorType") == "B&W Negative")
+        self.roll_develop_box.setEnabled(not bw)          # B&W film has no Develop preset
+
+    def _set_roll_develop(self, g: Group | None, develop: str | None):
+        """Every frame of the roll takes this Develop preset (one undo step per frame, like the film stock)."""
+        if g is None or g.kind != "roll" or not develop:
+            return
+        was_neutral = self._roll_is_neutral(g)
+        for ph in g.photos:
+            if ph.settings.develop != develop:
+                ph.settings.develop = develop
+                self._commit_history(ph)
+                self.render_thumb(ph)
+        if self.current in g.photos:
+            self.load_controls(self.current.settings)
+            self._sync_base = self.current.settings.copy()
+            self.request_preview()
+        self._update_saved_mark()
+        if self._roll_is_neutral(g) != was_neutral:
+            self.analyze_roll(g)                  # Neutral measures the roll's baseline; DC Conversion drops it
 
     # ----- Roll analysis ---------------------------------------------------
     def analyze_roll(self, g: Group):
@@ -6199,6 +6311,9 @@ class MainWindow(QMainWindow):
         members = [ph for ph in g.photos if not ph.failed]
         frames = [(ph.path, ph.settings.copy()) for ph in members]
         if not frames:
+            return
+        if not self._roll_is_neutral(g):
+            self._light_roll_analysis(g, [path for path, _st in frames])
             return
         g.analysis_id += 1
         mine = g.analysis_id
@@ -6228,6 +6343,26 @@ class MainWindow(QMainWindow):
                 return mine, None
         self.pool.start(Job(job, lambda r: self.signals.roll.emit(g, r)))
 
+    @staticmethod
+    def _roll_is_neutral(g: Group) -> bool:
+        """Whether most of the roll develops as Neutral: only then is its shared colour baseline measured.
+        DC Conversion balances every frame on its own, so the baseline changes nothing it shows."""
+        votes = [ph.settings.develop == "neutral" for ph in g.photos if not ph.failed]
+        return bool(votes) and sum(votes) * 2 > len(votes)
+
+    def _light_roll_analysis(self, g: Group, paths: list):
+        """A DC Conversion roll: only the shared white balance (file headers, quick), so its frames decode alike."""
+        g.analysis_id += 1
+        mine = g.analysis_id
+        g.analyzing = False
+
+        def job():
+            try:
+                return mine, ("white balance only", engine.roll_white_balance(paths))
+            except Exception as exc:              # a scan that cannot be read: each frame keeps its own
+                return mine, ("white balance only", None, str(exc))
+        self.pool.start(Job(job, lambda r: self.signals.roll.emit(g, r)))
+
     def on_roll_progress(self, g: Group, frac: float):
         if g.analyzing:
             g.progress = max(g.progress, frac)
@@ -6237,6 +6372,18 @@ class MainWindow(QMainWindow):
         """The progress line follows the roll on screen if it is being analysed, else any roll that
         is; once nothing runs, a roll on screen with no film stock asks for it there."""
         bar = self.roll_progress
+        loading = [g for g in self.groups if self._converting(g)]
+        if loading:
+            g = self.group if self.group in loading else loading[0]
+            n = len(g.photos)
+            if g.wb_pending:
+                done = len(g.wb_read)
+                text = f"{g.name}: reading the files…  {done} of {n}"
+            else:
+                done = sum(1 for ph in g.photos if ph.shown or ph.failed)
+                text = f"{g.name}: converting…  {done} of {n}"
+            bar.show_progress(g.name, done / max(n, 1), text)
+            return
         busy = [g for g in self.groups if g.kind == "roll" and g.analyzing]
         if busy:
             g = self.group if self.group in busy else busy[0]
@@ -6246,11 +6393,29 @@ class MainWindow(QMainWindow):
         elif self.group and self.group.kind == "roll" and not self.group.film_chosen and self.group in self.groups:
             bar.show_waiting(self.group.name)
         elif bar.waiting:
+            bar._working()                        # stops asking, and the next analysis has its bar back
             bar.hide()
 
     def on_roll_analyzed(self, g: Group, payload):
         mine, result = payload if isinstance(payload, tuple) else (g.analysis_id, payload)
         if mine != g.analysis_id or result is None:   # cancelled by a newer one: that one reports
+            return
+        if isinstance(result, tuple) and result and result[0] == "white balance only":
+            g.analyzing, g.analyzed = False, True
+            wb = result[1]
+            for ph in g.photos:
+                st = ph.settings
+                had = (st.raw_wb, st.roll_floors, st.roll_ceils, st.roll_axis, st.roll_slope)
+                if wb is not None:
+                    st.raw_wb = wb
+                st.roll_floors = st.roll_ceils = st.roll_axis = st.roll_slope = None
+                if had != (st.raw_wb, None, None, None, None):
+                    self.render_thumb(ph)
+            if self.current in g.photos:
+                self.request_preview()
+            self._refresh_group_item(g)
+            self._update_roll_status(g)
+            self._show_roll_progress()            # a film chosen meanwhile: the line stops asking for it
             return
         g.analyzing = False
         if g not in self.groups:
@@ -6274,11 +6439,12 @@ class MainWindow(QMainWindow):
                 else:                  # the roll, read near this frame's exposure, as far as it trusts it
                     st.roll_floors, st.roll_ceils, st.roll_slope = base[:3]
                     st.roll_axis = axis if trust >= ROLL_AXIS_TRUST else None
+                ph.fade_next = True               # the roll's baseline: the new picture crossfades in
                 self.render_thumb(ph)
             if self.current in g.photos:
                 self.request_preview()
-            if any(o.kind == "roll" and o.analyzing for o in self.groups):
-                self._show_roll_progress()        # another roll is still going
+            if any(o.kind == "roll" and o.analyzing for o in self.groups) or self._converting(g):
+                self._show_roll_progress()        # another roll is still going, or this one still converting
             else:
                 self.roll_progress.show_done(g.name)
         self._refresh_group_item(g)
@@ -6296,6 +6462,9 @@ class MainWindow(QMainWindow):
         return QIcon(pix)
 
     def render_thumb(self, p: Photo):
+        if p.group is not None and p.group.wb_pending:   # converts once the roll's white balance is known
+            self._thumb_wait.add(p)
+            return
         if p in self._thumb_busy:                 # one at a time per frame: it renders again, newest settings
             self._thumb_again.add(p)
             return
@@ -6314,10 +6483,10 @@ class MainWindow(QMainWindow):
             if p.item is not None:
                 p.item.setText("⚠ " + p.path.name)
                 p.item.setToolTip(result)
+            self._reveal_tick()                   # the frames after it do not wait for it
         else:
             p.ok = True
-            p.thumb = result
-            self.paint_thumb(p)
+            self._set_thumb(p, result)
         g = p.group
         if g and all(ph.ok or ph.failed for ph in g.photos):
             # a roll starts its shared analysis once every frame has loaded
@@ -6329,16 +6498,183 @@ class MainWindow(QMainWindow):
         if p.item is not None and not p.failed and p in self.photos and p.thumb is not None:
             self.paint_thumb(p)
 
-    def paint_thumb(self, p: Photo):
-        if p.thumb is None or p.item is None:
+    # ----- Loading: negative first, then each conversion in turn -------------
+    def _start_loading(self, p: Photo):
+        """A frame just added: its negative first (quick), then its as-shot white balance while the roll
+        waits for one, then its conversion. The pool runs them in that order (priority)."""
+        g, st, f = p.group, p.settings.copy(), p.path
+        if g is not None:
+            g.revealed_all = False
+        self.pool.start(Job(lambda: engine.negative_preview(f, st, GRID_RENDER),
+                            lambda r: self.signals.negative.emit(p, r)), 2)
+        if g is not None and g.wb_pending:
+            self.pool.start(Job(lambda: engine.as_shot_white_balance(f),
+                                lambda r: self.signals.as_shot.emit(p, r)), 1)
+        self.render_thumb(p)
+
+    def on_negative(self, p: Photo, img):
+        if not isinstance(img, np.ndarray):
             return
-        src = to_pixmap(p.thumb)
-        # the Grid view's picture: the render, no larger than GRID_RENDER (the preview's 1600 px is plenty more)
-        big = src if max(src.width(), src.height()) <= GRID_RENDER else \
-            src.scaled(GRID_RENDER, GRID_RENDER, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-        p.item.setData(Qt.UserRole, big)
+        p.neg = img
+        if not p.shown:
+            self.paint_thumb(p)
+        if p is self.current and p.thumb is None and not self.preview.crop_mode:
+            self._show_negative(p)
+
+    def _show_negative(self, p: Photo):
+        """The viewer shows the frame's negative until its conversion is ready; that one crossfades in."""
+        self.preview.set_image(to_pixmap(p.neg), draft=True, fade=True)
+        self._fade_next = True
+
+    def on_as_shot(self, p: Photo, wb):
+        g = p.group
+        if g is None or not g.wb_pending or p not in g.photos:
+            return
+        g.wb_read[p] = wb if isinstance(wb, tuple) else None
+        if len(g.wb_read) < len(g.photos):
+            self._show_roll_progress()
+            return
+        # every file read: the roll's one white balance (what its analysis finds too), then the conversions
+        roll_wb = engine.median_white_balance(list(g.wb_read.values()))
+        g.wb_pending, g.wb_read = False, {}
+        if roll_wb is not None:
+            for ph in g.photos:
+                ph.settings.raw_wb = roll_wb
+        for ph in g.photos:
+            if ph in self._thumb_wait:
+                self._thumb_wait.discard(ph)
+                self.render_thumb(ph)
+        if self.current in g.photos:
+            self.request_preview()
+        self._show_roll_progress()
+
+    @staticmethod
+    def _converting(g: Group) -> bool:
+        """Still loading: frames that have not turned from their negative to their conversion yet."""
+        return bool(g.photos) and (g.wb_pending or any(not (ph.shown or ph.failed) for ph in g.photos))
+
+    def _set_thumb(self, p: Photo, arr: np.ndarray):
+        """A conversion for the filmstrip. On loading it waits for its turn (_reveal_tick); later ones show
+        at once, or crossfade in when the roll's analysis changed them."""
+        old = p.thumb if p.shown else None
+        p.thumb = arr
+        if not p.shown:
+            self._reveal_tick()
+        elif p.fade_next and old is not None:
+            p.fade_next = False
+            self._start_fade(p, old)
+        else:
+            self.paint_thumb(p)
+
+    def _reveal_tick(self):
+        """Turn the next converted frame of each loading group, in filmstrip order, then wait a moment:
+        the frames change one after another however their conversions finished."""
+        if self._reveal_timer.isActive():
+            return
+        turned = False
+        for g in self.groups:
+            waiting = [ph for ph in g.photos if not (ph.shown or ph.failed)]
+            if waiting and waiting[0].thumb is not None and not g.wb_pending:
+                waiting[0].shown = True
+                self._start_fade(waiting[0], waiting[0].neg)
+                turned = True
+                waiting = waiting[1:]
+            if not waiting and g.photos and not g.revealed_all:
+                g.revealed_all = True
+                self._loaded(g)
+        if turned:
+            self._reveal_timer.start()
+            if any(self._converting(g) for g in self.groups):
+                self._show_roll_progress()
+
+    def _loaded(self, g: Group):
+        """Every frame of the group is converted: say so, unless its analysis still has more to say."""
+        if g.kind == "roll" and g.analyzing:
+            self._show_roll_progress()
+        elif g.kind == "roll" and g.analyzed and self._roll_is_neutral(g):
+            self.roll_progress.show_done(g.name)
+        else:
+            self.roll_progress.show_done(g.name, "converted")
+
+    def _start_fade(self, p: Photo, prev):
+        p.prev, p.fade = prev, 0.0
+        if p.item is None:                        # not on screen: nothing to animate
+            p.prev, p.fade = None, 1.0
+            return
+        # the pictures converted once: each tick only blends them (cheap on a slow computer too)
+        self._fading[p] = (time.monotonic(), to_pixmap(prev) if prev is not None else None, to_pixmap(p.thumb))
+        self.paint_thumb(p)
+        if not self._fade_timer.isActive():
+            self._fade_timer.start()
+
+    def _fade_tick(self):
+        # by the clock, not by ticks: a busy or coarse timer (Windows) makes a fade choppier, never longer
+        now = time.monotonic()
+        grid = self.gallery.isVisible()
+        for p, (t0, _, _) in list(self._fading.items()):
+            p.fade = min(1.0, (now - t0) * 1000 / REVEAL_FADE_MS)
+            if p.fade >= 1.0:
+                p.prev = None
+                del self._fading[p]
+                self.paint_thumb(p)
+            else:
+                self.paint_thumb(p, big=grid)     # the Grid view's picture only while it is on screen
+        if not self._fading:
+            self._fade_timer.stop()
+
+    @staticmethod
+    def _cover(painter: QPainter, rect: QRectF, pix: QPixmap):
+        """`pix` filling `rect`, its middle kept where the shapes differ."""
+        pw, ph = pix.width(), pix.height()
+        ra = rect.width() / max(rect.height(), 1e-6)
+        if pw / ph > ra:
+            sw = ph * ra
+            painter.drawPixmap(rect, pix, QRectF((pw - sw) / 2, 0, sw, ph))
+        else:
+            sh = pw / ra
+            painter.drawPixmap(rect, pix, QRectF(0, (ph - sh) / 2, pw, sh))
+
+    def _thumb_picture(self, p: Photo, bw: int, bh: int) -> QPixmap | None:
+        """The frame's filmstrip picture fitted in bw x bh px: its negative until its conversion is shown, then
+        the conversion; while it crossfades, a blend whose shape glides from the old picture's to the new one's."""
+        new = p.thumb if p.shown else p.neg
+        if new is None:
+            return None
+        cached = self._fading.get(p) if p.shown and p.fade < 1.0 else None
+        new_pix = cached[2] if cached else to_pixmap(new)
+        size = QSizeF(new_pix.size()).scaled(bw, bh, Qt.KeepAspectRatio)
+        if p.fade >= 1.0 or not p.shown:
+            return new_pix.scaled(int(round(size.width())), int(round(size.height())),
+                                  Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+        t = 1 - (1 - p.fade) ** 3                 # ease out
+        old_pix = cached[1] if cached else (to_pixmap(p.prev) if p.prev is not None else None)
+        old_size = QSizeF(old_pix.size()).scaled(bw, bh, Qt.KeepAspectRatio) if old_pix else size
+        w = old_size.width() + (size.width() - old_size.width()) * t
+        h = old_size.height() + (size.height() - old_size.height()) * t
+        out = QPixmap(max(1, int(round(w))), max(1, int(round(h))))
+        out.fill(QColor("#2a2c31"))               # the placeholder's grey, for a frame with no negative
+        painter = QPainter(out)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform)
+        rect = QRectF(0, 0, out.width(), out.height())
+        if old_pix is not None:
+            self._cover(painter, rect, old_pix)
+        painter.setOpacity(t)
+        self._cover(painter, rect, new_pix)
+        painter.end()
+        return out
+
+    def paint_thumb(self, p: Photo, big: bool = True):
+        if p.item is None:
+            return
+        if big:   # the Grid view's picture, no larger than GRID_RENDER (the preview's 1600 px is plenty more)
+            pic = self._thumb_picture(p, GRID_RENDER, GRID_RENDER)
+            if pic is None:
+                return
+            p.item.setData(Qt.UserRole, pic)
         # twice the pixels of its size on screen: sharp on a Retina display, and when it grows
-        pix = src.scaled(THUMB_SIZE * 2, THUMB_H * 2, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        pix = self._thumb_picture(p, THUMB_SIZE * 2, THUMB_H * 2)
+        if pix is None:
+            return
         pix.setDevicePixelRatio(2)
         if p in self.photos:                              # the frame number in a small corner tag
             painter = QPainter(pix)
@@ -6386,6 +6722,8 @@ class MainWindow(QMainWindow):
         p = self.current
         if p.thumb is not None and not self.preview.crop_mode and not self._show_original and not self._show_before:
             self.preview.set_image(to_pixmap(p.thumb), draft=True, fade=True)   # at once, while the sharp one renders
+        elif p.neg is not None and not self.preview.crop_mode:
+            self._show_negative(p)
         self.request_preview()                        # sharp, from the prepared decode when there is one
         self.refresh_exif()
         if self.current.note is None:             # checked once per frame, quietly, off the UI thread
@@ -6406,7 +6744,7 @@ class MainWindow(QMainWindow):
                     continue
                 self._prefetched.add(nb.path)
                 st = nb.settings.copy()
-                self.pool.start(Job(lambda nb=nb, st=st: engine.prefetch_preview(nb.path, st, PREVIEW_SIZE),
+                self.pool.start(Job(lambda nb=nb, st=st: engine.prefetch_preview(nb.path, st, self._preview_size()),
                                     lambda _r: None))
 
     def step_image(self, direction: int):
@@ -6494,7 +6832,14 @@ class MainWindow(QMainWindow):
         self.mixer.setVisible(not st.grayscale)                     # nor colours to mix
         self._mask_for(st)
         self._fill_paper_box(st)
+        self.develop_box.blockSignals(True)
+        self.develop_box.setCurrentIndex(max(self.develop_box.findData(st.develop), 0))
+        self.develop_box.setEnabled(not st.grayscale)     # B&W film has no Develop preset
+        self.develop_box.blockSignals(False)
+        if getattr(self, "group", None) is not None and self.current in self.group.photos:
+            self._show_roll_develop(self.group)            # an undo or a selection edit moves the roll's too
         self.wb_box.setVisible(not st.grayscale)                    # nor a white balance to set
+        self.split_box.setVisible(not st.grayscale)                 # nor colours to tone with
         if self.bw_joke.isHidden() != (not st.grayscale):
             before = self.more_body.height()
             self.bw_joke.setVisible(st.grayscale)
@@ -6571,6 +6916,19 @@ class MainWindow(QMainWindow):
         self.paper_box.setCurrentIndex(max(i, 0))      # a look of the other kind shows (and renders) as None
         self.paper_box.blockSignals(False)
 
+    def _on_develop(self, _i: int = 0):
+        if not self.current:
+            return
+        g = self.current.group
+        was_neutral = self._roll_is_neutral(g) if g and g.kind == "roll" else None
+        self.current.settings.develop = self.develop_box.currentData() or "neutral"
+        self._apply_to_selection()
+        self.edited()
+        if g is self.group:
+            self._show_roll_develop(self.group)
+        if was_neutral is not None and self._roll_is_neutral(g) != was_neutral:
+            self.analyze_roll(g)                  # most of the roll changed between Neutral and DC Conversion
+
     def _on_paper(self, _i: int = 0):
         if not self.current:
             return
@@ -6639,15 +6997,33 @@ class MainWindow(QMainWindow):
 
     # ----- Sync Roll -------------------------------------------------------
     def _sync_keys(self) -> list[str]:
+        return self._group_keys("sync")
+
+    def _copy_keys(self) -> list[str]:
+        return self._group_keys("copy")
+
+    @staticmethod
+    def _group_keys(name: str) -> list[str]:
+        """The edit groups Sync or Copy carries (SYNC_GROUPS keys), as ticked in its options."""
         import json
         try:
-            keys = json.loads(pref("sync") or "null")
+            keys = json.loads(pref(name) or "null")
         except ValueError:
             keys = None
         return [k for k in keys if k in SYNC_GROUPS] if isinstance(keys, list) else list(SYNC_DEFAULT)
 
     def _sync_choices(self):
-        """The gear beside Sync Roll: tick what Sync sends (remembered)."""
+        """The arrow beside Sync Roll: tick what Sync sends (remembered)."""
+        self._sync_pop = self._group_choices("sync", self.sync_gear, "SYNC ROLL SENDS",
+                                             "From this frame to every frame of the group.")
+
+    def _copy_choices(self):
+        """The arrow beside Copy: tick what Copy and Paste carry (remembered)."""
+        self._copy_pop = self._group_choices("copy", self.copy_gear, "COPY AND PASTE CARRY",
+                                             "From the copied frame to the selected frames.")
+
+    def _group_choices(self, name: str, anchor: QWidget, heading: str, about: str) -> QWidget:
+        """A popup of the edit groups above `anchor`, one tick each, saved in pref `name` as they change."""
         import json
         pop = QWidget(self, Qt.Popup)
         pop.setAttribute(Qt.WA_TranslucentBackground)      # the rounded plate below shows its corners
@@ -6659,15 +7035,15 @@ class MainWindow(QMainWindow):
         lay = QVBoxLayout(plate)
         lay.setContentsMargins(18, 16, 20, 16)
         lay.setSpacing(11)
-        title = QLabel("SYNC ROLL SENDS")
+        title = QLabel(heading)
         title.setObjectName("rowLabel")
         lay.addWidget(title)
         lay.addSpacing(2)
-        chosen = self._sync_keys()
+        chosen = self._group_keys(name)
 
         def save():
             hidden = [k for k in chosen if k not in boxes]          # kept while their option is not offered
-            set_pref("sync", json.dumps(hidden + [k for k, cb in boxes.items() if cb.isChecked()]))
+            set_pref(name, json.dumps(hidden + [k for k, cb in boxes.items() if cb.isChecked()]))
         boxes = {}
         for key, (label, _fields) in SYNC_GROUPS.items():
             if key == "samplers" and not pref("pro"):
@@ -6678,14 +7054,14 @@ class MainWindow(QMainWindow):
             boxes[key] = cb
             lay.addWidget(cb)
         lay.addSpacing(2)
-        hint = QLabel("From this frame to every frame of the group.")
+        hint = QLabel(about)
         hint.setObjectName("hint")
         lay.addWidget(hint)
         pop.adjustSize()
-        at = self.sync_gear.mapToGlobal(QPoint(0, 0))
+        at = anchor.mapToGlobal(QPoint(0, 0))
         pop.move(at.x(), at.y() - pop.height() - 6)
-        self._sync_pop = pop                       # kept while it is open
         pop.show()
+        return pop                                 # kept by the caller while it is open
 
     def sync_roll(self):
         """Send the chosen edits of this frame to every other frame of its group."""
@@ -6732,6 +7108,9 @@ class MainWindow(QMainWindow):
         The draft timer is only started when idle, never restarted: restarting it on every
         slider movement would postpone the render until the slider stopped.
         """
+        now = time.monotonic()
+        self._edit_streak = self._edit_streak + 1 if now - self._last_edit < self.MOVING_GAP else 1
+        self._last_edit = now
         if not self.render_timer.isActive():
             self.render_timer.start()
         if self._dirty_thumbs and not self._thumb_timer.isActive():
@@ -6746,8 +7125,9 @@ class MainWindow(QMainWindow):
         return (repr(st), size, uncropped, self._show_before, self._show_original)
 
     def _settled(self):
+        self._edit_streak = 0                     # the edit came to rest: the next one starts as a click
         p = self.current
-        sharp = p is not None and self._shown_key == self._render_key(p.settings, PREVIEW_SIZE, self.preview.crop_mode)
+        sharp = p is not None and self._shown_key == self._render_key(p.settings, self._preview_size(), self.preview.crop_mode)
         if not sharp or self.preview_busy or self.preview_pending:
             self.request_preview()                # the edits came to rest: their sharp render
         self._check_sharp_fit()                   # full view: and its full-resolution picture
@@ -6853,11 +7233,22 @@ class MainWindow(QMainWindow):
     def copy_settings(self):
         if self.current:
             self._clipboard = self.current.settings.copy()
-            self.statusBar().showMessage("Settings copied. Select frames and press Paste to Selected.")
+            self._clipboard_samplers = [QPointF(q) for q in self.current.samplers]
+            self.statusBar().showMessage("Settings copied. Select frames and press Paste.")
 
     def paste_settings(self):
+        """The copied frame's edits, as far as Copy's options tick, on the selected frames. Settings
+        no group offers (the scanning setup's) always come along; the film stock's never do."""
         if not self._clipboard:
             self.statusBar().showMessage("Copy settings from a frame first.")
+            return
+        keys = self._copy_keys()
+        grouped = {f for _label, fs in SYNC_GROUPS.values() for f in fs}
+        rest = [f for f in self._clipboard.__dataclass_fields__ if f not in grouped and f not in NOT_EDITS + PER_FRAME]
+        fields = [f for k in keys for f in SYNC_GROUPS[k][1]]
+        samplers = "samplers" in keys and pref("pro")
+        if not fields and not samplers:
+            self.statusBar().showMessage("Nothing to paste: tick something in Copy's options.", 5000)
             return
         targets = self.selected_others() + ([self.current] if self.current else [])
         if self.current and self._history_timer.isActive():
@@ -6865,10 +7256,16 @@ class MainWindow(QMainWindow):
             self._commit_history()
         before, steps = self._seq_now, {}
         for ph in targets:
-            new = self._clipboard.copy()
-            for f in NOT_EDITS + PER_FRAME:
-                setattr(new, f, getattr(ph.settings, f))
-            ph.settings = new
+            if samplers:
+                ph.samplers[:] = [QPointF(q) for q in self._clipboard_samplers]
+            st = ph.settings
+            for f in fields + rest:
+                setattr(st, f, getattr(self._clipboard, f))
+            if "framing" in keys:
+                st.auto_rect, st.auto_key = None, ""      # an auto crop is found again on each frame
+                if st.auto_crop:
+                    st.crop = None
+                self._autocrop_asked.pop(ph, None)
             self._step(ph)
             steps[ph] = ph.hindex
             self.render_thumb(ph)
@@ -6950,6 +7347,7 @@ class MainWindow(QMainWindow):
             self.current.settings.auto_crop = on
             if on:
                 self.current.settings.crop = None   # auto replaces a manual crop
+                self._await_frame = (self.current, time.monotonic())
                 self.auto_level(self.current)
             else:                                   # off: the frame as it was, the levelling included
                 self._drop_levelling(self.current)
@@ -6977,8 +7375,12 @@ class MainWindow(QMainWindow):
             return
         st = p.settings.copy()
         self._levelling.add(p)
-        self.pool.start(Job(lambda: engine.auto_level(p.path, st), lambda r: self.signals.level.emit(p, r, automatic)),
-                        URGENT if p is self.current else 0)
+        if p is self.current:                     # on the viewer's thread: its card and its decode, so it is quick
+            size = self._preview_size()
+            self.preview_pool.start(Job(lambda: engine.auto_level(p.path, st, size, gpu=True),
+                                        lambda r: self.signals.level.emit(p, r, automatic)))
+        else:
+            self.pool.start(Job(lambda: engine.auto_level(p.path, st), lambda r: self.signals.level.emit(p, r, automatic)))
 
     def on_levelled(self, p: Photo, angle, automatic: bool):
         self._levelling.discard(p)
@@ -7033,7 +7435,15 @@ class MainWindow(QMainWindow):
             del self._autocrop_asked[p]
         st = p.settings
         if isinstance(result, str) or result is None or not st.auto_crop or st.crop:
+            if p is self.current and self._await_frame[0] is p:
+                self._end_frame_wait()
+                self.request_preview()            # no frame to wait for: show it as it is
             return                                # no border found (NegPy keeps the whole frame), or Auto went off
+        if self._await_frame[0] is p:
+            self._end_frame_wait()
+            changed_view = p is self.current and not self.preview.crop_mode
+        else:
+            changed_view = False
         rect, found_key = result
         if engine.auto_crop_key(st) != found_key:
             if p is self.current:
@@ -7041,7 +7451,7 @@ class MainWindow(QMainWindow):
             return
         changed = tuple(rect) != tuple(st.auto_rect or ())
         st.auto_rect, st.auto_key = rect, found_key
-        if changed and p is self.current and not self.preview.crop_mode:
+        if (changed or changed_view) and p is self.current and not self.preview.crop_mode:
             self.request_preview()                # its exact framing now, not at the next slider touch
         pv = self.preview
         if p is self.current and pv.crop_mode and self._crop_seed is not None and pv._grab is None \
@@ -7115,6 +7525,7 @@ class MainWindow(QMainWindow):
                               roll_ceils=old.roll_ceils, roll_axis=old.roll_axis, roll_slope=old.roll_slope)
         engine.settings_for_stock(new, p.group.stock if p.group else None)
         new.auto_crop = pref("auto_crop_new")
+        new.develop = engine.develop_for_stock(p.group.stock if p.group else None, pref("develop"))
         return new
 
     def reset_current(self):
@@ -7537,7 +7948,7 @@ class MainWindow(QMainWindow):
             return
         if p.path not in self._src_long:
             self._src_long[p.path] = engine.source_long_edge(p.path)
-        if self._src_long[p.path] and self._src_long[p.path] <= PREVIEW_SIZE * 1.25:
+        if self._src_long[p.path] and self._src_long[p.path] <= self._preview_size() * 1.25:
             return                                    # the preview already holds about every pixel
         self._hires_busy = self._hires_bg = True
         key, st = self._settings_key(p), p.settings.copy()
@@ -8099,6 +8510,7 @@ class MainWindow(QMainWindow):
             for n, b in self.ratio_btns.items():
                 b.setChecked(n == ("Original" if self._crop_original else "Free"))
             pv.ratio, pv.ratio_follows = self._crop_original, self._crop_original is not None   # no refit: it is this shape
+            self._place_in_frame(pv.crop)        # the picture where it lies in the scan, until the whole scan arrives
             self.crop_btn.setText("Apply")
             self.crop_btn.setProperty("go", True)
             self._mark(self.crop_btn, False)
@@ -8120,8 +8532,10 @@ class MainWindow(QMainWindow):
         self._update_toolbars()
         self.statusBar().clearMessage()
         seed, self._crop_seed = self._crop_seed, None
+        whole_view = pv.source
         if apply and seed is not None and pv.crop is not None and self.current.settings.auto_crop and all(
                 abs(a - b) < 0.002 for a, b in zip(pv.crop.getCoords(), seed.getCoords())):
+            self._cut_to_frame(whole_view)
             self.request_preview()                # opened and applied untouched: it stays Auto
             return
         if apply:
@@ -8134,16 +8548,76 @@ class MainWindow(QMainWindow):
                 self._drop_levelling(self.current)       # the whole frame, as it was scanned
             st.auto_crop = False
             self.load_controls(st)
+            self._cut_to_frame(whole_view)
             self.edited()
             return
+        self._cut_to_frame(whole_view)
         self.request_preview()
 
+    def _place_in_frame(self, crop: QRectF | None):
+        """Opening the crop tool: the cropped picture on screen, drawn where it lies in the whole scan, so
+        the view does not show it enlarged while the whole scan renders."""
+        pv = self.preview
+        src = pv.source
+        if src is None or crop is None or crop.width() <= 0.01 or crop.height() <= 0.01:
+            return
+        w, h = round(src.width() / crop.width()), round(src.height() / crop.height())
+        if max(w, h) > 12000:
+            return
+        canvas = QPixmap(w, h)
+        canvas.fill(QColor("#141418"))
+        painter = QPainter(canvas)
+        painter.drawPixmap(round(crop.x() * w), round(crop.y() * h), src)
+        painter.end()
+        pv.set_image(canvas, draft=True)
+
+    def _cut_to_frame(self, whole: QPixmap | None):
+        """Leaving the crop tool: the whole scan on screen, cut to the frame's crop, until its render arrives."""
+        if whole is None or not self.current:
+            return
+        st = self.current.settings
+        r = st.crop or (st.auto_rect if st.auto_crop else None) or (0.0, 0.0, 1.0, 1.0)
+        box = QRect(round(r[0] * whole.width()), round(r[1] * whole.height()),
+                    round((r[2] - r[0]) * whole.width()), round((r[3] - r[1]) * whole.height()))
+        if box.width() > 4 and box.height() > 4:
+            self.preview.set_image(whole.copy(box), draft=True)
+
     # ----- Preview ---------------------------------------------------------
+    MOVING_GAP = 0.35         # s: edits closer together than this are a drag, and render lighter
+    CLICK_WAIT = 0.08         # s: the first render of an edit waits this long to tell a click from a drag
+    FRAME_WAIT = 4.0          # s: after Auto crop is switched on, the picture holds until the frame is found, at most this long
+
+    def _waiting_for_frame(self) -> bool:
+        """Auto crop was just switched on: the picture on screen stays until its frame is known, so it
+        changes once, to the final crop, instead of passing through an approximate one."""
+        p, since = self._await_frame
+        st = self.current.settings if self.current else None
+        if p is not self.current or st is None or not st.auto_crop or st.crop or st.auto_rect \
+                or time.monotonic() - since > self.FRAME_WAIT or self.preview.crop_mode:
+            self._end_frame_wait()
+            return False
+        if not self._frame_timer.isActive():
+            self._frame_timer.start()             # in case the search never answers
+        return True
+
+    def _end_frame_wait(self):
+        self._await_frame = (None, 0.0)
+        self._frame_timer.stop()
+
     def request_preview(self, draft: bool = False):
         if not self.current:
             return
+        if self.current.group is not None and self.current.group.wb_pending:
+            return                                # renders once the roll's white balance is known (on_as_shot)
         if not draft:
             self._ensure_auto_crop(self.current)
+        if self._waiting_for_frame():
+            return
+        if draft and self._edit_streak == 1 and engine.gpu_active() and self._preview_size() > PREVIEW_MOVING_MAX:
+            wait = self.CLICK_WAIT - (time.monotonic() - self._last_edit)
+            if wait > 0.005:                      # one click or the start of a drag: a drag sends its next edit by then
+                self.render_timer.start(int(wait * 1000) + 1)
+                return
         if self.preview_busy:          # render the newest settings when this one ends
             self.preview_pending = True
             self._pending_full = self._pending_full or not draft
@@ -8158,10 +8632,14 @@ class MainWindow(QMainWindow):
             engine.settings_for_stock(before, p.group.stock if p.group else None)
             st = before
         uncropped = self.preview.crop_mode
-        # On the graphics card a sharp render costs what the CPU's draft did: edits render sharp,
-        # with no soft draft to swap out when the slider stops. A frame switch's draft stays quick.
+        # On the graphics card a draft renders at the screen's size, or at PREVIEW_MOVING on a screen past
+        # PREVIEW_MOVING_MAX (a large Retina picture); the screen-sized render follows on a pause.
         sharp_drafts = draft and engine.gpu_active() and not self._show_original
-        size = PREVIEW_SIZE if (not draft or sharp_drafts) else PREVIEW_DRAFT
+        # a lighter draft only while edits keep coming (a slider or the crop dragged); one click renders sharp at once
+        moving = self._edit_streak > 1
+        size = (self._preview_size() if not draft else
+                (PREVIEW_MOVING if moving and self._preview_size() > PREVIEW_MOVING_MAX else self._preview_size())
+                if sharp_drafts else PREVIEW_DRAFT)
         if self._show_original:
             fn = lambda: engine.original_preview(p.path, st, size)
         else:
@@ -8171,6 +8649,16 @@ class MainWindow(QMainWindow):
         self._request_draft[rid] = draft
         self._request_geom[rid] = (st.rotation % 4, st.mirror)
         self.preview_pool.start(Job(fn, lambda r: self.signals.preview.emit(p, r, rid)))
+
+    def _prepare_contrast(self, p: Photo):
+        """Contrast is the one slider that measures the frame first: measured now, in the background, its
+        first move renders as fast as the others."""
+        st, uncropped = p.settings.copy(), self.preview.crop_mode
+        if p in self._contrast_busy or engine.contrast_ready(p.path, st, uncropped):
+            return
+        self._contrast_busy.add(p)
+        self.pool.start(Job(lambda: engine.prepare_contrast(p.path, st, uncropped),
+                            lambda _r: self._contrast_busy.discard(p)))
 
     def on_preview(self, p: Photo, result, request_id: int):
         self.preview_busy = False
@@ -8197,9 +8685,9 @@ class MainWindow(QMainWindow):
                 self.preview.angle = p.settings.fine_rotation - self._rendered_angle
                 if not self._request_draft.get(request_id, False):
                     self._prefetch_neighbours(p)
+                    self._prepare_contrast(p)
                 if not self.preview.crop_mode and not self._show_before and not self._show_original:
-                    p.thumb = result
-                    self.paint_thumb(p)
+                    self._set_thumb(p, result)
                     if not self._request_draft.get(request_id, False) and not self._settle_timer.isActive() \
                             and not self.preview_pending:
                         self._stale_thumb = None    # the finished edit is on the filmstrip
@@ -9113,7 +9601,7 @@ def main():
     if sys.platform == "darwin" and not os.environ.get("MallocSpaceEfficient") and not getattr(sys, "frozen", False):
         os.environ["MallocSpaceEfficient"] = "1"
         try:
-            os.execv(sys.executable, [sys.executable, "-m", "simpleneg", *sys.argv[1:]])
+            os.execv(sys.executable, [sys.executable, "-m", "dumbconvert", *sys.argv[1:]])
         except OSError:
             pass                          # could not restart: carry on as before
     app = QApplication(sys.argv)
@@ -9129,6 +9617,6 @@ def main():
     win.show()
     win.offer_restore()                              # a crash's work, else the saved session; else nothing to ask
     win._recovery_timer.start()
-    if len(sys.argv) > 1:          # allow: python -m simpleneg file1.tif folder/ ...
+    if len(sys.argv) > 1:          # allow: python -m dumbconvert file1.tif folder/ ...
         win.add_rolls([Path(a) for a in sys.argv[1:]])
     sys.exit(app.exec())

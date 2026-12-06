@@ -16,10 +16,12 @@ import json
 import sys
 from dataclasses import dataclass
 
-from PySide6.QtCore import QRectF, QSettings, Qt, Signal
+from PySide6.QtCore import QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QKeySequence, QPainter
 from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QPushButton, QSizePolicy,
                                QVBoxLayout, QWidget)
+
+from . import settings
 
 # The command key and the Return key as this system names them, for anything shown to the user.
 MOD = "Cmd" if sys.platform == "darwin" else "Ctrl"
@@ -165,7 +167,7 @@ def pretty(name: str) -> str:
 
 
 def load() -> dict[str, str]:
-    raw = QSettings("SimpleNeg", "SimpleNeg").value(SETTINGS_KEY, "")
+    raw = settings().value(SETTINGS_KEY, "")
     try:
         saved = json.loads(raw) if raw else None
     except (TypeError, ValueError):
@@ -181,7 +183,7 @@ def load() -> dict[str, str]:
 
 
 def save(bindings: dict[str, str]):
-    QSettings("SimpleNeg", "SimpleNeg").setValue(SETTINGS_KEY, json.dumps(bindings))
+    settings().setValue(SETTINGS_KEY, json.dumps(bindings))
 
 
 class KeyboardView(QWidget):

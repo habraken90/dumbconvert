@@ -18,9 +18,9 @@ python3 -m venv .venv
 ./run.command
 ```
 
-`run.command` starts the app on a Mac. On Linux, start it with `.venv/bin/python -m simpleneg`.
+`run.command` starts the app on a Mac. On Linux, start it with `.venv/bin/python -m dumbconvert`.
 On Windows, use `.venv\Scripts\` wherever these steps say `.venv/bin/`, and start the app with
-`.venv\Scripts\python -m simpleneg`.
+`.venv\Scripts\python -m dumbconvert`.
 
 ## Before you open a pull request
 

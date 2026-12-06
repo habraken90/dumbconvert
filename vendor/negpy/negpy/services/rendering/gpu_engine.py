@@ -11,7 +11,7 @@ import numpy as np
 import wgpu  # type: ignore
 
 from negpy.features.lab.logic import wb_gains
-from negpy.features.lab.models import hsl_active
+from negpy.features.lab.models import channel_curves_active, hsl_active
 from negpy.domain.models import AspectRatio, ExportResolutionMode, WorkspaceConfig
 from negpy.features.exposure.analysis import (
     COLOR_HIST_BINS,
@@ -420,7 +420,7 @@ class GPUEngine:
             "exposure": 480,
             "transfer": 240,
             "clahe_u": 32,
-            "lab": 208,
+            "lab": 624,
             "lith": 64,
             "cyanotype": 64,
             "sabattier": 32,
@@ -2441,9 +2441,13 @@ class GPUEngine:
             float(min(h_rot, w_rot)),
         ) + struct.pack("ffffffff", float(2.0 ** float(lab.exposure_ev)), float(lab.tone_highlights),
                         float(lab.tone_shadows), float(lab.tone_whites), float(lab.tone_blacks),
-                        1.0 if hsl_active(lab) and not is_mono(settings.process) else 0.0, 0.0, 0.0,
+                        1.0 if hsl_active(lab) and not is_mono(settings.process) else 0.0,
+                        1.0 if channel_curves_active(lab) else 0.0, 0.0,
                         ) + struct.pack("24f", *lab.hsl_hue, *lab.hsl_saturation, *lab.hsl_luminance) + struct.pack(
-            "4f", *(wb_gains(lab.wb_temp, lab.wb_tint) if not is_mono(settings.process) else (1.0, 1.0, 1.0)), 0.0)
+            "4f", *(wb_gains(lab.wb_temp, lab.wb_tint) if not is_mono(settings.process) else (1.0, 1.0, 1.0)), 0.0) + struct.pack(
+            "4f", *((0.0,) * 4 if is_mono(settings.process) else
+                    (lab.film_rolloff, lab.film_shadow_chroma, lab.film_chroma_knee, lab.film_chroma_lift))) + struct.pack(
+            "100f", *((lab.channel_curves or (0.0,) * 99) + (0.0,)))
 
         is_bw = 1 if is_mono(settings.process) else 0
 

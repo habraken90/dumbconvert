@@ -1144,11 +1144,12 @@ class ImageProcessor:
             # from it; a full one runs it in negpy_core, from LibRaw's linear decode, whose sites
             # keep LibRaw's own scaled values.
             native = None if fast else native_markesteijn_passes(raw, algo, highlight_mode)
+            libraw_algo = algo
             if fast and is_xtrans(raw) or native:
                 algo = rawpy.DemosaicAlgorithm.LINEAR
             # NonStandardFileWrapper has no camera calibration to read; its postprocess ignores user_sat anyway.
             user_sat = None if isinstance(raw, NonStandardFileWrapper) else _user_sat(raw)
-            rgb = raw.postprocess(
+            post = dict(
                 gamma=(1, 1),
                 no_auto_bright=True,
                 adjust_maximum_thr=0.0,  # fixed white level, never the frame's own max
@@ -1157,14 +1158,19 @@ class ImageProcessor:
                 user_wb=user_wb,
                 output_bps=16,
                 output_color=rawpy.ColorSpace.raw,
-                demosaic_algorithm=algo,
                 user_flip=0,
                 highlight_mode=highlight_mode,
                 bright=highlight_reconstruction_bright_gain(wb_for_gain, highlight_mode),
                 **post_kw,
             )
+            rgb = raw.postprocess(demosaic_algorithm=algo, **post)
             if native:
-                rgb = negpy_core.xtrans_markesteijn(np.ascontiguousarray(rgb), xtrans_pattern(raw), libraw_rgb_cam(raw), native)
+                try:
+                    rgb = negpy_core.xtrans_markesteijn(np.ascontiguousarray(rgb), xtrans_pattern(raw), libraw_rgb_cam(raw), native)
+                except ValueError:
+                    # a mosaic negpy_core cannot tile (too small, an unusual pattern): LibRaw demosaics it
+                    logger.warning(f"Markesteijn left to LibRaw for {os.path.basename(file_path)}")
+                    rgb = raw.postprocess(demosaic_algorithm=libraw_algo, **post)
             rgb = ensure_rgb(rgb)
             # Sensor-native decode leaves the buffer in camera primaries, and the
             # transparency transfer needs the matrix to reach the working space.
@@ -2164,7 +2170,8 @@ class ImageProcessor:
             f32_buffer = self._clone_bake(f32_buffer, params)
 
             params, _ = _resolve_armed_autocrop(f32_buffer, params)
-            params, _ = _resolve_meter_rect(f32_buffer, params)
+            meter_source = f"{detect_key}{hair_bake_token(orig_ret)}|{f32_buffer.shape[0]}x{f32_buffer.shape[1]}"
+            params, _ = _resolve_meter_rect(f32_buffer, params, self._meter_memo, meter_source)
 
             if self._cpu_only(params):
                 prefer_gpu = False

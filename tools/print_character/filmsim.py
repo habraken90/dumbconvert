@@ -190,7 +190,7 @@ def dumbconvert_lab(path, centres, film_profile, settings=None, grey_card=None):
     """grey_card: a negative of only the grey scale, same stock and scan. Read as a one-frame roll,
     it fixes the film's colour (like a lab calibrating a stock) so the chart's own colours cannot."""
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-    from simpleneg import engine
+    from dumbconvert import engine
     st = engine.Settings(film=film_profile, **(settings or {}))
     if grey_card is not None:
         from negpy.features.process.models import neutral_axis_tuple

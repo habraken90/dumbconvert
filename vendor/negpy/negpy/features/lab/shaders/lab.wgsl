@@ -23,10 +23,12 @@ struct LabUniforms {
     tone_whites: f32,
     tone_blacks: f32,
     hsl_on: f32,            // 1.0 when the colour mixer acts (never on B&W)
-    _pad1: f32,
+    curves_on: f32,         // 1.0 when the channel curves act (apply_channel_curves)
     _pad2: f32,
     hsl: array<vec4<f32>, 6>,   // hue[0..4], hue[4..8], saturation x2, luminance x2 (apply_hsl in logic.py)
     wb_gain: vec4<f32>,         // Temp and Tint as channel gains (wb_gains in logic.py); 1 = off
+    film: vec4<f32>,            // film finish: rolloff, shadow chroma, chroma knee, chroma lift (apply_film_finish)
+    curves: array<vec4<f32>, 25>,   // channel curves: 33 knots for R, then G, then B (99 of 100 values)
 };
 
 // Colour mixer: Oklab on the linear working space. Mirrors apply_hsl and its constants in logic.py.
@@ -66,6 +68,45 @@ fn apply_hsl(c: vec3<f32>) -> vec3<f32> {
     let c2 = chroma * clamp(1.0 + ds, 0.0, 2.0);
     let lab2 = vec3<f32>(lab.x * (1.0 + dl * HSL_LUMINANCE), c2 * cos(a), c2 * sin(a));
     let lms2 = HSL_LAB_TO_LMS * lab2;
+    return max(HSL_LMS_TO_RGB * (lms2 * lms2 * lms2), vec3<f32>(0.0));
+}
+
+fn curve_knot(i: u32) -> f32 {
+    return params.curves[i / 4u][i % 4u];
+}
+
+// Channel curves: mirrors apply_channel_curves in logic.py (33 knots, piecewise linear on the encoded scale).
+fn apply_channel_curves(c: vec3<f32>) -> vec3<f32> {
+    let e = pow(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(256.0 / 563.0)) * 32.0;
+    var out = vec3<f32>(0.0);
+    for (var ch = 0u; ch < 3u; ch++) {
+        let i = min(u32(floor(e[ch])), 31u);
+        let t = e[ch] - f32(i);
+        let lo = curve_knot(ch * 33u + i);
+        let hi = curve_knot(ch * 33u + i + 1u);
+        out[ch] = lo + (hi - lo) * t;
+    }
+    return pow(max(out, vec3<f32>(0.0)), vec3<f32>(563.0 / 256.0));
+}
+
+// Film finish: mirrors apply_film_finish and its FILM_* constants in logic.py.
+fn apply_film_finish(c: vec3<f32>) -> vec3<f32> {
+    let lms = pow(max(HSL_RGB_TO_LMS * c, vec3<f32>(0.0)), vec3<f32>(1.0 / 3.0));
+    let lab = HSL_LMS_TO_LAB * lms;
+    let cc = length(lab.yz);
+    let gain = 1.0 + params.film.w * smoothstep(0.03, 0.06, cc) * (1.0 - smoothstep(0.09, 0.16, cc));
+    var c2 = cc * gain;
+    let over = max(c2 - 0.10, 0.0);
+    if (over > 0.0) {
+        c2 = 0.10 + over / (1.0 + params.film.z * over / 0.10);
+    }
+    c2 = c2 * (1.0 - params.film.x * smoothstep(0.70, 1.0, lab.x));
+    c2 = c2 * (1.0 - params.film.y * (1.0 - smoothstep(0.0, 0.35, lab.x)));
+    var scale = 1.0;
+    if (cc > 1e-6) {
+        scale = c2 / max(cc, 1e-6);
+    }
+    let lms2 = HSL_LAB_TO_LMS * vec3<f32>(lab.x, lab.y * scale, lab.z * scale);
     return max(HSL_LMS_TO_RGB * (lms2 * lms2 * lms2), vec3<f32>(0.0));
 }
 
@@ -583,6 +624,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     if (params.hsl_on > 0.5) {
         color = apply_hsl(color);
+    }
+    if (any(params.film != vec4<f32>(0.0))) {
+        color = apply_film_finish(color);
+    }
+    if (params.curves_on > 0.5) {
+        color = apply_channel_curves(color);
     }
 
     textureStore(output_tex, coords, vec4<f32>(clamp(color, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0));

@@ -1,11 +1,11 @@
-"""Pro toolbar measurements (simpleneg/pro.py): histogram, clipping, colour samplers, colour mask."""
+"""Pro toolbar measurements (dumbconvert/pro.py): histogram, clipping, colour samplers, colour mask."""
 
 import unittest
 
 import numpy as np
 
 import support  # noqa: F401  (a QApplication for the QImage and QPixmap calls)
-from simpleneg import pro
+from dumbconvert import pro
 
 
 class MeasureTest(unittest.TestCase):
@@ -63,14 +63,14 @@ class MeasureTest(unittest.TestCase):
         self.assertEqual(pro.band_weight(rgb, 5)[0, 2], 0.0)         # a grey is in no band
 
     def test_band_at_matches_the_mixer_dropper(self):
-        from simpleneg import engine
+        from dumbconvert import engine
         rgb = np.full((20, 20, 3), (60, 170, 70), np.uint8)
         self.assertEqual(pro.band_at(rgb, 0.5, 0.5), engine.mixer_band((60, 170, 70)))
         self.assertIsNone(pro.band_at(np.full((20, 20, 3), 128, np.uint8), 0.5, 0.5))
 
     def test_a_pixmap_reads_back_as_the_same_pixels(self):
         rgb = np.random.default_rng(3).integers(0, 256, (31, 47, 3), dtype=np.uint8)   # an odd width pads each line
-        from simpleneg.app import to_pixmap
+        from dumbconvert.app import to_pixmap
         np.testing.assert_array_equal(pro.pixels(to_pixmap(rgb)), rgb)
 
 

@@ -70,6 +70,9 @@ never change the picture.
 
 ## Zoom
 
+The preview is rendered at the picture area's own pixels (two per point on a Retina screen, 1600 to 3200 px on
+its long side), so it shows one to one instead of enlarged; a larger window renders it again.
+
 Check grain, focus and dust like in Lightroom: **Z** or a click toggles between Fit and 100% (one scan pixel per
 screen pixel) around the pointer; **pinch** or **Cmd + scroll** zooms smoothly; **drag** or **scroll** pans. Fit is
 the furthest out. Past the preview's resolution DumbConvert renders the full-resolution picture in the background
@@ -109,18 +112,19 @@ metadata written into exported files: **date**, **location**, **camera**, **lens
 - **Strip and Grid views**: the two icons at the right of the bottom bar. Grid shows the whole roll where the photo
   was (the slider beside them sets the frame size); click or Cmd/Shift-click to select, and the panels edit the
   selection as in the strip. Double-click a frame to open it; Crop, Heal and full view open it too.
-- **Scroll a slider**: hover a fader and swipe up or down with two fingers (or turn the mouse wheel), or hover a
-  Refine slider and swipe sideways. It follows the fingers, one step for each steady bit of movement.
+- **Sliders never scroll**: scrolling over a fader, a slider or a dropdown scrolls the panel and changes nothing.
+  Drag, click a fader's arrows, use its key, or type the number.
 - **Type a number**: click the number under a fader or beside a Refine slider and type one; Return or clicking away
   applies it, Esc keeps the old one. Double-click resets.
 - **Hold for Before**: shows the automatic conversion without your adjustments (same crop).
 - **Batch editing**: select several frames (Cmd/Shift-click) and any adjustment changes all of
-  them. **Copy Settings / Paste to Selected** does the same between any frames. Crop, rotation
-  and straightening always stay per frame.
+  them. **Copy / Paste** does the same between any frames. The arrow beside Copy picks what Paste
+  carries, like Sync's: the same groups, remembered on their own. Crop and rotation stay per frame
+  unless ticked there.
 - **Straighten**: ±15° slider, or **Auto**, which levels the picture using the film frame's edges.
   The empty corners are cropped away.
-- **Roll details**: film stock, camera, lens, date shot (2024 / 2024-06 / 2024-06-21), location
-  and push/pull, all written into exported files.
+- **Roll details**: film stock, Develop preset, camera, lens, date shot (2024 / 2024-06 / 2024-06-21)
+  and location, all written into exported files.
 
 ## Pro toolbar
 
@@ -172,9 +176,9 @@ does not fit continues on a second sheet. The sheet is drawn by NegPy's contact-
 
 | File | What it does |
 |---|---|
-| `simpleneg/engine.py` | Maps DumbConvert's sliders onto NegPy's `WorkspaceConfig` and calls its renderer. **Start here.** |
-| `simpleneg/app.py` | The window: film strip, preview, sliders, export. |
-| `simpleneg/keys.py` | Key bindings: the list of actions, the defaults, the keyboard drawing, saving. |
+| `dumbconvert/engine.py` | Maps DumbConvert's sliders onto NegPy's `WorkspaceConfig` and calls its renderer. **Start here.** |
+| `dumbconvert/app.py` | The window: film strip, preview, sliders, export. |
+| `dumbconvert/keys.py` | Key bindings: the list of actions, the defaults, the keyboard drawing, saving. |
 | `vendor/negpy/` | NegPy's conversion engine (a trimmed copy, changed for this app). Its `docs/PIPELINE.md` explains the colour science. |
 
 ## How the controls map to NegPy
@@ -191,6 +195,7 @@ does not fit continues on a second sheet. The sheet is drawn by NegPy's contact-
 | Settings (gear tab) ▸ Flat field | Flat field gain map from a photo of the bare light panel (NegPy's `compute_gain`), all images: fixes uneven light and vignetting |
 | Refine ▸ Light: Exposure, Highlights, Shadows, Whites, Blacks | Lightroom-like tone controls on the finished positive (`exposure_ev`, `tone_*`, Lab stage) |
 | Refine ▸ Color: Temp / Tint | White balance on the positive, like a raw converter's (`wb_temp` / `wb_tint`); the dropper sets them from a spot that should be grey |
+| Refine ▸ Color: Split toning | One hue for the highlights and one for the shadows, at one gentle strength: NegPy's toning stage (`highlight_tint_*` / `shadow_tint_*`, CIELAB), after the lab, so DC Conversion's curves never undo it; far left is off. Colour film only |
 | Refine ▸ Color: Mixer | Hue, saturation and luminance per colour band, in Oklab (`hsl_*`); the dropper picks the band from the photo |
 | Refine ▸ Finish: Print look | Lab print (the default, see below), None (a straight conversion) or one of NegPy's papers and minilab renderings (`paper_profile`) |
 | (automatic) Dye separation | `dye_separation` 1.1 under white light, 1.0 under RGB light |
@@ -222,10 +227,44 @@ DumbConvert starts from a more film-like setup than NegPy's neutral defaults:
 
 | Setting | NegPy default | DumbConvert | Why |
 |---|---|---|---|
-| Look | Digital (a straight conversion) | Lab print | A straight scan conversion leaves out what printing on photo paper does to a negative's colour. Lab print adds it back, per film stock, from the makers' data sheets: a spectral simulation of each film exposed, scanned under a white LED by real camera sensors, and printed on the paper its maker pairs it with (`PRINT_CHARACTER` in `engine.py`, method in `tools/print_character/`). Kodak stocks turn yellows toward amber and blues toward teal with quieter greens; Fujifilm keeps lemon yellows and cooler greens. A stock with no data of its own gets its maker's average: Fujifilm's for Fujifilm stocks, Kodak's for the rest. With no film stock chosen there is no character to add: the conversion stays straight, so choosing the film is what brings its look. 70 % of the measured hue turns, with the overall colourfulness left as it is; a colour is only ever made quieter, never stronger. |
+| Look | Digital (a straight conversion) | Lab print | A straight scan conversion leaves out what printing on photo paper does to a negative's colour. Lab print adds it back, per film stock, from the makers' data sheets: a spectral simulation of each film exposed, scanned under a white LED by real camera sensors, and printed on the paper its maker pairs it with (`PRINT_CHARACTER` in `engine.py`, method in `tools/print_character/`). Kodak stocks turn yellows toward amber and blues toward teal with quieter greens; Fujifilm keeps lemon yellows and cooler greens. A stock with no data of its own gets its maker's average: Fujifilm's for Fujifilm stocks, Kodak's for the rest. With no film stock chosen there is no character to add: the conversion stays straight, so choosing the film is what brings its look. The full measured hue turns, with the overall colourfulness left as it is; a colour is only ever made quieter, never stronger. |
 | Crosstalk | off | the film's dye matrix (Generic C41 or the roll's stock), 1.0 | Under white light a camera mixes the dye layers a little; the film's own matrix unmixes the film. |
 | Dye Separation | 1.0 | 1.1 (white light) | A small overall lift for what a broadband light and a Bayer sensor lose. |
-| Cast Removal | 0.5 | 0.2 | Less neutralizing keeps the film's own colour character. |
+| Cast Removal | 0.5 | 0.2 | NegPy's 0.5 tints the greys of a roll; the auto curves (below) balance each frame instead. |
+
+### Develop: Neutral, DC Conversion, DC Conversion + Grade
+
+Every colour frame has a Develop preset: set it for a whole roll in the roll's details, or per frame above
+the colour faders. New frames start on Neutral, or on the preset chosen in Settings, and Sync carries it. Each is measured once per frame from the whole scan, rendered with the look at its
+defaults: the picture is the auto crop's box, so your crop, straightening and sliders never change it,
+and your sliders work on top. NegPy draws everything (both engines), so preview, zoom and export agree.
+
+- **Neutral**: the plain conversion. Cinema film (CineStill, Kodak Vision3 and its respools, Lomography
+  Cine200) and B&W film start on it when chosen (`engine.neutral_develop`); a regular film chosen after one
+  goes back to the Settings preset. B&W has no other preset.
+- **DC Conversion** (`dumbconvert/curves.py`): DumbConvert's colour engine, three tone curves per frame (lab `channel_curves`).
+
+| Rule | What it does |
+|---|---|
+| Stretch | each channel half way toward its own darkest and brightest 0.5 % |
+| Balance | each channel's average 40 % of the way toward a shared midtone, by a power: black and white stay |
+| Balance per tone | shadows, midtones and highlights each 30 % toward grey; blue and cyan areas (sky, water, shade) never count |
+| Print | one fixed curve per channel: the final contrast and character |
+| Rebate | when the scan shows the film's border, tones at its level print black; brighter tones are untouched |
+
+- **DC Conversion + Grade** (`dumbconvert/grade.py` on top of DC Conversion): DumbConvert's own edit, close to a final export.
+  Each per-photo change is found by trying it on the frame's analysis render as DC Conversion prints it.
+
+| Rule | How |
+|---|---|
+| Brighter when dim | shadows and midtones lift 60 % of the way toward a median L* of 54; highlights and sky keep their values; a frame is never darker; a night frame (median under 22) barely moves |
+| A little warmer | the near-grey parts move 70 % of the way toward b* 3, never cooler; bright blue areas (sky) never count |
+| Sky detail | Highlights comes down (up to 0.3) when the brightest parts run into white; a print shoulder on every frame, stronger near white; large bright areas held back (NegPy tone mask); the curves ease into white (0.78 to 0.99, encoded) |
+| Skies and water calmer | blues lose up to 18 % saturation (aquas 0.8 of it), by how strong the frame's blues are |
+| Colours apart | saturation x 0.95; NegPy film finish: subtle colours up, strong ones calmer |
+| A touch of colour | shadows a little warmer (deep blues warm a touch), highlights a faint warm cream; any cast left in the near-grey shadows and highlights goes |
+
+Each frame is balanced on its own, so the frames of a bracket can differ a little in colour.
 
 To expose another NegPy control, find its field in `vendor/negpy/negpy/features/*/models.py`
 (the comments there say what it does), add it to `Settings` in `engine.py`,

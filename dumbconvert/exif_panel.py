@@ -16,14 +16,14 @@ import json
 import urllib.parse
 import urllib.request
 
-from PySide6.QtCore import (QDate, QEvent, QObject, QPoint, QPointF, QRunnable, QSettings, QStringListModel,
+from PySide6.QtCore import (QDate, QEvent, QObject, QPoint, QPointF, QRunnable, QStringListModel,
                             Qt, QThreadPool, QTimer, Signal)
 from PySide6.QtGui import QAction, QColor, QIcon, QMouseEvent, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (QComboBox, QCompleter, QDateEdit, QDialog, QDialogButtonBox, QGridLayout, QHBoxLayout,
                                QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu, QPushButton, QVBoxLayout,
                                QWidget)
 
-from . import engine
+from . import engine, settings
 
 # (key, label, section, example shown when there is no value)
 FIELDS = [
@@ -372,7 +372,7 @@ class PresetStore(QObject):
 
     def __init__(self):
         super().__init__()
-        raw = QSettings("SimpleNeg", "SimpleNeg").value(PRESETS_KEY, "")
+        raw = settings().value(PRESETS_KEY, "")
         try:
             data = json.loads(raw) if raw else {}
         except (TypeError, ValueError):
@@ -390,7 +390,7 @@ class PresetStore(QObject):
         self._save()
 
     def _save(self):
-        QSettings("SimpleNeg", "SimpleNeg").setValue(PRESETS_KEY, json.dumps(self.presets))
+        settings().setValue(PRESETS_KEY, json.dumps(self.presets))
         self.changed.emit()
 
 

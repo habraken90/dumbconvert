@@ -279,6 +279,60 @@ def apply_hsl(img: ImageBuffer, hue: tuple, saturation: tuple, luminance: tuple)
     return np.ascontiguousarray(np.maximum(out, 0.0), dtype=np.float32)
 
 
+# Film finish (apply_film_finish), Oklab L and chroma; lab.wgsl mirrors these.
+FILM_ROLLOFF_L = (0.70, 1.0)      # L over which bright colours fade toward white
+FILM_SHADOW_L = 0.35              # L under which shadows lose colour, most at black
+FILM_KNEE_C = 0.10                # chroma above which strong colours compress
+FILM_LIFT_C = (0.03, 0.06, 0.09, 0.16)   # chroma: lift fades in, full, fades out, gone (near-greys and strong colours keep)
+
+
+def _smoothstep(e0: float, e1: float, x: np.ndarray) -> np.ndarray:
+    t = np.clip((x - e0) / (e1 - e0), 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def apply_film_finish(img: ImageBuffer, rolloff: float, shadow: float, knee: float, lift: float) -> ImageBuffer:
+    """Film-like colour by tone and strength, in Oklab on the linear working space: subtle colours gain
+    (`lift`), strong ones compress softly (`knee`), and colour fades toward white in the highlights
+    (`rolloff`) and toward black in deep shadows (`shadow`). Hue and lightness stay; each is 0..1."""
+    if not (rolloff or shadow or knee or lift):
+        return img
+    rgb = np.asarray(img, dtype=np.float32)
+    lms = np.cbrt(np.maximum(rgb @ _RGB_TO_LMS.T.astype(np.float32), 0.0))
+    lab = lms @ _LMS_TO_LAB.T.astype(np.float32)
+    L, a, b = lab[..., 0], lab[..., 1], lab[..., 2]
+    c = np.hypot(a, b)
+    lo0, lo1, hi0, hi1 = FILM_LIFT_C
+    gain = 1.0 + lift * _smoothstep(lo0, lo1, c) * (1.0 - _smoothstep(hi0, hi1, c))
+    c2 = c * gain
+    over = np.maximum(c2 - FILM_KNEE_C, 0.0)
+    c2 = np.where(over > 0.0, FILM_KNEE_C + over / (1.0 + knee * over / FILM_KNEE_C), c2)
+    c2 = c2 * (1.0 - rolloff * _smoothstep(FILM_ROLLOFF_L[0], FILM_ROLLOFF_L[1], L))
+    c2 = c2 * (1.0 - shadow * (1.0 - _smoothstep(0.0, FILM_SHADOW_L, L)))
+    scale = np.where(c > 1e-6, c2 / np.maximum(c, 1e-6), 1.0).astype(np.float32)
+    lab = np.stack([L, a * scale, b * scale], axis=-1)
+    lms = lab @ _LAB_TO_LMS.T.astype(np.float32)
+    out = (lms * lms * lms) @ _LMS_TO_RGB.T.astype(np.float32)
+    return np.ascontiguousarray(np.maximum(out, 0.0), dtype=np.float32)
+
+
+def apply_channel_curves(img: ImageBuffer, knots: tuple) -> ImageBuffer:
+    """Three tone curves, one per channel, on the working space's encoded values (563/256 power, clamped
+    to 0..1): each is piecewise linear through evenly spaced knots. Empty knots: no change."""
+    if not knots:
+        return img
+    k = np.asarray(knots, dtype=np.float32).reshape(3, -1)
+    n = k.shape[1] - 1
+    e = np.power(np.clip(np.asarray(img, dtype=np.float32), 0.0, 1.0), np.float32(256.0 / 563.0)) * np.float32(n)
+    i = np.minimum(np.floor(e), n - 1).astype(np.int32)
+    t = e - i.astype(np.float32)
+    out = np.empty_like(e)
+    for c in range(3):
+        lo, hi = k[c][i[..., c]], k[c][i[..., c] + 1]
+        out[..., c] = lo + (hi - lo) * t[..., c]
+    return np.ascontiguousarray(np.power(np.maximum(out, 0.0), np.float32(563.0 / 256.0)), dtype=np.float32)
+
+
 WB_TEMP_STOPS = 0.5    # red up and blue down (warmer) by this many stops at Temp's end
 WB_TINT_STOPS = 0.4    # green down (more magenta) by this many stops at Tint's end
 
