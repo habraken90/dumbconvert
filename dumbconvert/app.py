@@ -2436,10 +2436,12 @@ class ElidedLabel(QLabel):
     """One line that ends in … when it does not fit, instead of widening its parent; the whole
     text is then the tooltip of `tip_on`."""
 
-    def __init__(self, tip_on: QWidget | None = None):
+    def __init__(self, tip_on: QWidget | None = None, mode=Qt.ElideRight):
         super().__init__()
         self._full = ""
         self._tip_on = tip_on
+        self._mode = mode
+        self._base_tip = ""                            # its own tooltip, shown while the whole text fits
         self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)   # as wide as its text, or less
 
     def setText(self, text: str):
@@ -2461,10 +2463,18 @@ class ElidedLabel(QLabel):
         self._elide()
 
     def _elide(self):
-        shown = self.fontMetrics().elidedText(self._full, Qt.ElideRight, max(self.width(), 0))
+        shown = self.fontMetrics().elidedText(self._full, self._mode, max(self.width(), 0))
         if shown != super().text():
             super().setText(shown)
-        (self._tip_on or self).setToolTip(self._full if shown != self._full else "")
+        tip = self._full if shown != self._full else self._base_tip
+        if self._tip_on is not None:
+            self._tip_on.setToolTip(tip)
+        else:
+            QLabel.setToolTip(self, tip)
+
+    def setToolTip(self, tip: str):
+        self._base_tip = tip
+        self._elide()
 
 
 class RollCard(QFrame):
@@ -3984,6 +3994,17 @@ class StatusBar(QStatusBar):
 
 
 class MainWindow(QMainWindow):
+    def changeEvent(self, e):
+        super().changeEvent(e)
+        if e.type() in (QEvent.StyleChange, QEvent.FontChange) and hasattr(self, "tab_plate"):
+            QTimer.singleShot(0, self._fit_left_to_tabs)
+
+    def _fit_left_to_tabs(self):
+        """The rolls column is as wide as the tab bar over it: a wider system font (Windows) widens both."""
+        for w in (self.tab_plate, *self.tab_plate.findChildren(QWidget)):
+            w.ensurePolished()
+        self.left.setFixedWidth(max(LEFT_W, self.tab_plate.sizeHint().width()))
+
     TOOLTIPS = {
         "highlight_tone": "The bright parts: left brings back detail in skies and skin, right brightens them",
         "shadow_tone": "The dark parts: right opens up detail in the shadows, left deepens them",
@@ -4194,6 +4215,7 @@ class MainWindow(QMainWindow):
         self.signals.note.connect(self.on_note)
 
         self._build_ui()
+        self._fit_left_to_tabs()
         self.update_nav()
         self._build_keys()
 
@@ -5129,7 +5151,8 @@ class MainWindow(QMainWindow):
             text = QVBoxLayout()
             text.setSpacing(2)
             n = QLabel(name)
-            a = QLabel(about)
+            a = ElidedLabel(mode=Qt.ElideMiddle)     # a file name in it is shortened in the middle, in its own font
+            a.setText(about)
             a.setObjectName("rollSub")
             a.setProperty("settingAbout", True)
             for w in (n, a):
@@ -5293,9 +5316,8 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _flat_text(path: str) -> str:
-        """The flat field in use, on one line: a long file name is shortened in the middle."""
-        name = Path(path).name
-        return f"Using {name if len(name) <= 26 else name[:12] + '…' + name[-12:]}"
+        """The flat field in use (its label shortens a long name in the middle, the whole one on hover)."""
+        return f"Using {Path(path).name}"
 
     def choose_flat(self):
         exts = " ".join(f"*{x}" for x in sorted(engine.IMAGE_EXTENSIONS))

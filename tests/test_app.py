@@ -2695,8 +2695,14 @@ class SwitchTest(AppTestCase):
         self.assertGreaterEqual(len(abouts), 10)
         for a in abouts:
             self.assertFalse(a.wordWrap())
-            self.assertLessEqual(a.fontMetrics().horizontalAdvance(a.text()), a.width(), f"cut off: {a.text()!r}")
-            self.assertLess(len(a.text()), 45, f"too long for one short line: {a.text()!r}")
+            drawn = QLabel.text(a)                    # what is on screen: a long file name is shortened in it
+            self.assertLessEqual(a.fontMetrics().horizontalAdvance(drawn), a.width(), f"cut off: {drawn!r}")
+            if a is not win.flat_label:
+                self.assertLess(len(a.text()), 45, f"too long for one short line: {a.text()!r}")
+        full = "Using a-very-long-flat-field-photo-name-from-the-camera.tif"
+        if QLabel.text(win.flat_label) != full:
+            self.assertEqual(win.flat_label.toolTip(), full, "the whole flat field name is not on hover")
+        self.assertTrue(abouts[0].toolTip(), "a setting's line lost its tooltip")
         win.set_flat(None)
 
     def test_settings_use_switches(self):
