@@ -230,6 +230,33 @@ def test_a_mosaic_negpy_core_cannot_tile_is_demosaiced_by_libraw() -> None:
     assert rgb.shape == (6, 6, 3)
 
 
+def test_white_balance_headroom_keeps_what_the_multipliers_lift_past_white() -> None:
+    """A bright negative scan: red times its white balance passes the sensor ceiling. With headroom the
+    decode scales against the widest multiplier and gives the gain back in float, so red reads above 1.0
+    instead of clipping at it; without, it stays the Clip decode."""
+    from unittest.mock import patch
+
+    import negpy.services.rendering.image_processor as ip
+
+    class Raw(_XTransRaw):
+        camera_whitebalance = (2.0, 1.0, 1.5, 1.0)
+
+        def postprocess(self, **kwargs):
+            self.seen.update(kwargs)
+            return np.full((6, 6, 3), 65535, dtype=np.uint16)
+
+    for headroom in (True, False):
+        raw = Raw()
+        with patch.object(ip, "loader_factory") as lf:
+            lf.get_loader.return_value = (raw, {})
+            rgb, _ = ImageProcessor()._decode_sensor_rgb("/x.raf", linear_raw=False, fast=True, wb_headroom=headroom)
+        if headroom:
+            assert raw.seen["highlight_mode"] == 1 and raw.seen["bright"] == 1.0
+            assert rgb.dtype == np.float32 and np.allclose(rgb, 2.0)
+        else:
+            assert raw.seen["highlight_mode"] == 0 and rgb.dtype == np.uint16
+
+
 def test_a_highlight_mode_leaves_the_demosaic_to_libraw() -> None:
     """LibRaw rebuilds blown highlights after its own demosaic, so that decode stays whole in LibRaw."""
     import rawpy
@@ -264,6 +291,7 @@ def _fake_decode_recorder(calls, record=None):
         highlight_mode=0,
         bake_camera_wb=False,
         load_ir=True,
+        wb_headroom=False,
     ):
         calls.append(fast if record is None else record(fast, demosaic))
         return np.zeros((4, 4, 3), dtype=np.uint16), {"orientation": 1, "color_space": "sRGB"}

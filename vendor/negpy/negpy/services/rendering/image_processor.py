@@ -1088,8 +1088,13 @@ class ImageProcessor:
         highlight_mode: int = 0,
         bake_camera_wb: bool = False,
         load_ir: bool = True,
+        wb_headroom: bool = False,
     ) -> Tuple[np.ndarray, Dict[str, Any]]:
         """Decode one RAW to sensor-native (output_color=raw), linear RGB.
+
+        `wb_headroom` keeps what white balance lifts past the sensor ceiling on a Clip decode: libraw
+        scales against the widest multiplier (highlight_mode 1, no reconstruction), and the gain comes
+        back in float32, above 1.0 where a channel would have clipped. Only sensor saturation clips.
 
         `fast` allows a half-size decode (contact-sheet tiles), or a linear demosaic on
         X-Trans, where half_size would distort colors (see _use_half_size_decode). A full X-Trans
@@ -1139,6 +1144,11 @@ class ImageProcessor:
                 user_wb = [1, 1, 1, 1]
                 use_camera_wb_flag = False
                 wb_for_gain = None
+            headroom = 1.0
+            if wb_headroom and highlight_mode == 0 and wb_for_gain is not None and not positive_decode:
+                gains = [float(g) for g in list(wb_for_gain)[:3]]
+                if min(gains) > 0 and max(gains) / min(gains) > 1.0 + 1e-6:
+                    headroom, highlight_mode = max(gains) / min(gains), 1
             post_kw: Dict[str, Any] = {"half_size": True} if fast and _use_half_size_decode(raw) else {}
             # LibRaw runs Markesteijn on one core. A shrunk render cannot tell linear interpolation
             # from it; a full one runs it in negpy_core, from LibRaw's linear decode, whose sites
@@ -1160,7 +1170,7 @@ class ImageProcessor:
                 output_color=rawpy.ColorSpace.raw,
                 user_flip=0,
                 highlight_mode=highlight_mode,
-                bright=highlight_reconstruction_bright_gain(wb_for_gain, highlight_mode),
+                bright=1.0 if headroom != 1.0 else highlight_reconstruction_bright_gain(wb_for_gain, highlight_mode),
                 **post_kw,
             )
             rgb = raw.postprocess(demosaic_algorithm=algo, **post)
@@ -1172,6 +1182,8 @@ class ImageProcessor:
                     logger.warning(f"Markesteijn left to LibRaw for {os.path.basename(file_path)}")
                     rgb = raw.postprocess(demosaic_algorithm=libraw_algo, **post)
             rgb = ensure_rgb(rgb)
+            if headroom != 1.0:
+                rgb = rgb.astype(np.float32) * np.float32(headroom / 65535.0)
             # Sensor-native decode leaves the buffer in camera primaries, and the
             # transparency transfer needs the matrix to reach the working space.
             metadata["cam_xyz"] = camera_xyz_matrix(raw)
@@ -1322,6 +1334,7 @@ class ImageProcessor:
                 highlight_mode=highlight_mode,
                 bake_camera_wb=bake_wb,
                 load_ir=params.retouch.ir_dust_remove,
+                wb_headroom=True,
             )
         # No embedded profile (scanner-raw linear, sensor-native RAW) means the buffer is
         # already in the working space, so "Same as Source" exports without converting.

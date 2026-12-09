@@ -630,7 +630,9 @@ def scan_note(path: Path) -> str:
     src, _, _ = ip._load_source_f32(str(path), to_config(Settings()), fast_decode=True)
     px = src[::8, ::8].reshape(-1, 3)
     ip.release_source_cache()
-    clipped = float((px >= 0.99).mean(axis=0).max())      # share of pixels at the sensor's limit
+    # share of pixels at the sensor's limit: each channel's own ceiling, which white balance can lift past 1.0
+    top = px.max(axis=0)
+    clipped = float(max(((px[:, c] >= 0.995 * top[c]).mean() if top[c] >= 0.9 else 0.0) for c in range(3)))
     brightest = float(np.percentile(px, 99.5, axis=0).max())
     note = ("scan overexposed: use a shorter shutter" if clipped > 0.01 else
             "scan very dark: a longer shutter gives cleaner colour" if brightest < 0.2 else "")
