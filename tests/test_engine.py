@@ -452,8 +452,7 @@ class LightTest(unittest.TestCase):
         np.testing.assert_allclose(rgb.crosstalk_matrix, engine.film_matrix(tuple(dyes)))
         self.assertAlmostEqual(white_cfg.exposure.dye_separation, 1.1)
         self.assertAlmostEqual(rgb_cfg.exposure.dye_separation, 1.0)
-        self.assertFalse(white.linear_raw)
-        self.assertTrue(rgb.linear_raw)
+        self.assertTrue(white.linear_raw and rgb.linear_raw, "the camera's white balance reached the decode")
         for m in (white.crosstalk_matrix, rgb.crosstalk_matrix):    # rows keep grey grey
             np.testing.assert_allclose(np.array(m).reshape(3, 3).sum(1), 1.0, atol=1e-9)
 
@@ -626,6 +625,7 @@ class RollColourTest(unittest.TestCase):
         cfg = engine.to_config(engine.Settings(raw_wb=(1.78, 1.0, 2.11)))
         self.assertEqual(cfg.process.decode_wb, (1.78, 1.0, 2.11))
         self.assertIsNone(engine.to_config(engine.Settings()).process.decode_wb)
+        self.assertFalse(cfg.process.linear_raw, "the roll's balance needs a white-balanced decode")
         self.assertIsNone(engine.roll_white_balance([test_file(dust=False)]), "a TIFF scan has no camera white balance")
 
 

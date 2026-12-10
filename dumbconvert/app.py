@@ -6354,7 +6354,7 @@ class MainWindow(QMainWindow):
 
         def job():
             try:
-                # reading the white balances is quick (file headers); measuring the frames is the work
+                # the film-base balances are cached from loading; measuring the frames is the work
                 wb = engine.roll_white_balance([path for path, _st in frames],
                                                progress=lambda i, n: tick(0.1 * i / max(n, 1)))
                 for _path, st in frames:          # the roll is measured on the white balance it will decode on
@@ -6522,7 +6522,7 @@ class MainWindow(QMainWindow):
 
     # ----- Loading: negative first, then each conversion in turn -------------
     def _start_loading(self, p: Photo):
-        """A frame just added: its negative first (quick), then its as-shot white balance while the roll
+        """A frame just added: its negative first (quick), then its film-base white balance while the roll
         waits for one, then its conversion. The pool runs them in that order (priority)."""
         g, st, f = p.group, p.settings.copy(), p.path
         if g is not None:
@@ -6530,7 +6530,7 @@ class MainWindow(QMainWindow):
         self.pool.start(Job(lambda: engine.negative_preview(f, st, GRID_RENDER),
                             lambda r: self.signals.negative.emit(p, r)), 2)
         if g is not None and g.wb_pending:
-            self.pool.start(Job(lambda: engine.as_shot_white_balance(f),
+            self.pool.start(Job(lambda: engine.film_base_balance(f),
                                 lambda r: self.signals.as_shot.emit(p, r)), 1)
         self.render_thumb(p)
 

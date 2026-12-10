@@ -24,7 +24,6 @@ from pathlib import Path
 import numpy as np
 from negpy.domain.models import ExportConfig, ExportFormat, WorkspaceConfig
 from negpy.features.process.models import DEFAULT_CROSSTALK_MATRIX
-from negpy.features.process.models import scan_setup_values
 from negpy.services.assets.crosstalk import CrosstalkProfiles
 from negpy.infrastructure.loaders.constants import SUPPORTED_RAW_EXTENSIONS
 from negpy.services.rendering.image_processor import ImageProcessor
@@ -34,6 +33,8 @@ from dumbconvert import curves, grade
 IMAGE_EXTENSIONS = {".tif", ".tiff", ".jpg", ".jpeg", ".png"} | {
     e.lower() for e in SUPPORTED_RAW_EXTENSIONS
 }
+
+CAMERA_RAW_EXTENSIONS = {e.lower() for e in SUPPORTED_RAW_EXTENSIONS} - {".tif", ".tiff", ".jpg", ".jpeg", ".jxl"}
 
 MODES = {"color": "Color Negative", "bw": "B&W Negative"}
 
@@ -305,8 +306,9 @@ def to_config(st: Settings, uncropped: bool = False, path: Path | None = None,
         "skin_protection": st.skin_protection,
         # White light mixes the dye layers; extra separation gives back what it loses. RGB light does not.
         "dye_separation": st.dye_separation if st.light != "rgb" else 1.0,
-        # A camera under RGB light: no camera white balance in the decode (NegPy's scanning-setup rule)
-        "linear_raw": scan_setup_values("camera", "narrowband" if st.light == "rgb" else "white")[0],
+        # The camera's white balance never reaches the decode: a roll decodes on its film-base balance
+        # (raw_wb below), anything else unbalanced
+        "linear_raw": not st.raw_wb,
         "wb_cyan": CMY_SCALE * CMY_BALANCE[0] * (st.cyan - 1.0),
         "wb_magenta": CMY_SCALE * CMY_BALANCE[1] * (st.magenta - 1.0),
         "wb_yellow": CMY_SCALE * CMY_BALANCE[2] * (st.yellow - 1.0),
@@ -354,7 +356,7 @@ def to_config(st: Settings, uncropped: bool = False, path: Path | None = None,
         # Unmix the dye layers in density space, before NegPy measures the film.
         flat["crosstalk_strength"] = st.crosstalk
         # The film's own dye matrix under either light; white light differs only in the extra
-        # dye separation above and the camera white balance in the decode.
+        # dye separation above.
         flat["crosstalk_matrix"] = film_matrix(tuple(matrix))
         flat["crosstalk_profile"] = st.film
         flat["crosstalk_process"] = "Color Negative"
@@ -1543,49 +1545,56 @@ def view_from_raw(grid: np.ndarray, x: float, y: float) -> tuple[float, float]:
     return CoordinateMapping.map_raw_to_viewport(x, y, grid)
 
 
-_as_shot: dict[str, tuple | None] = {}
+_base_balance: dict[str, tuple | None] = {}
 
 
-def as_shot_white_balance(path: Path) -> tuple | None:
-    """A camera RAW's as-shot white balance (R, 1, B over green); None for anything else. Read once per
-    file: rawpy unpacks the whole raw to give it, which takes a second on a compressed X-Trans file."""
+def film_base_balance(path: Path) -> tuple | None:
+    """A camera RAW's decode white balance from its film base (R, G, B gains, the strongest channel 1): the
+    thinnest film in the picture decodes neutral, whatever the light's colour. None for a scan, which
+    carries its scanner's balance. The camera's own white balance never takes part."""
+    if path.suffix.lower() not in CAMERA_RAW_EXTENSIONS:
+        return None
     try:
         key = source_hash(path)
     except OSError:
         return None
-    if key in _as_shot:
-        return _as_shot[key]
-    import rawpy
+    if key in _base_balance:
+        return _base_balance[key]
+    from negpy.services.rendering.image_processor import _downsample_to_long_edge
     found = None
     try:
-        with rawpy.imread(str(path)) as raw:
-            wb = [float(v) for v in raw.camera_whitebalance[:3]]
-        if wb[1] > 0 and wb[0] > 0 and wb[2] > 0:
-            found = (wb[0] / wb[1], 1.0, wb[2] / wb[1])
+        ip = _processor()
+        src, _, _ = ip._load_source_f32(str(path), to_config(Settings()), fast_decode=True)
+        ip.release_source_cache()
+        small = _downsample_to_long_edge(src, 800)
+        h, w = small.shape[:2]
+        base = np.percentile(small[int(.1 * h):int(.9 * h), int(.1 * w):int(.9 * w)].reshape(-1, 3), 99.0, axis=0)
+        if np.all(base > 0):
+            found = tuple(round(float(v), 4) for v in base.max() / base)
     except Exception:
         pass
-    _as_shot[key] = found
+    _base_balance[key] = found
     return found
 
 
 def median_white_balance(found: list) -> tuple | None:
-    """The roll's one white balance from its frames' as-shot ones (None entries skipped)."""
+    """The roll's one decode white balance from its frames' film-base ones (None entries skipped)."""
     found = [wb for wb in found if wb is not None]
     if not found:
         return None
     m = np.median(np.array(found), axis=0)
-    return (round(float(m[0]), 4), 1.0, round(float(m[2]), 4))
+    return tuple(round(float(v), 4) for v in m / m.min())
 
 
 def roll_white_balance(paths: list[Path], progress=None) -> tuple | None:
-    """One white balance for a roll's camera RAWs: the median of their as-shot ones (R, 1, B over
-    green). None when the roll has no camera RAWs (a scanner's TIFFs carry their own balance).
+    """One decode white balance for a roll's camera RAWs: the median of their film-base ones. None when
+    the roll has no camera RAWs (a scanner's TIFFs carry their own balance).
     `progress(done, total)` is called as it goes, with the files read so far."""
     found = []
     for i, p in enumerate(paths):
         if progress:
             progress(i, len(paths))
-        found.append(as_shot_white_balance(p))
+        found.append(film_base_balance(p))
     return median_white_balance(found)
 
 

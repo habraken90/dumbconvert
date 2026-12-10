@@ -206,7 +206,7 @@ does not fit continues on a second sheet. The sheet is drawn by NegPy's contact-
 | Clean Area (A) | The shape you draw is filled with heal bands (`manual_heal_strokes`), so inside it NegPy repairs whatever stands out from the film around it and leaves clean film alone. Right-click a shape to remove it; each shape is one undo step. |
 | Pick Grey (W) | DumbConvert's own: sets C/M/Y so the clicked spot comes out grey |
 | (automatic) Film crosstalk | From the roll's film stock (`crosstalk_matrix`), the film's own dye matrix under either light |
-| Settings ▸ Scanning light | White (a broadband panel: camera white balance in the decode, dye separation 1.1) or RGB (separate LEDs: a linear decode, no extra separation) |
+| Settings ▸ Scanning light | White (a broadband panel: dye separation 1.1) or RGB (separate LEDs: no extra separation). Camera RAWs never decode on the camera's white balance: a roll decodes on one balance read from its film base |
 | Settings ▸ Accent | The colour of what is chosen: purple, blue, gold or teal |
 | Settings ▸ Vintage theme | The look of a minilab scanner's software around 2000 (a Windows 2000 desktop: grey bevelled buttons and panels, white sunken fields, navy title-bar headers, Tahoma). Only the look changes; every control stays where it is. The accent is fixed to navy while it is on |
 

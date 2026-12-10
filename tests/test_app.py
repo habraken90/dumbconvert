@@ -2239,7 +2239,7 @@ class LoadingRevealTest(AppTestCase):
         thumb, seen = self._held(gate)
         shots = {"frame01.tif": (1.8, 1.0, 2.0), "frame02.tif": (1.7, 1.0, 2.2), "frame03.tif": (1.9, 1.0, 2.1)}
         with mock.patch.object(app.engine, "thumbnail", thumb), \
-                mock.patch.object(app.engine, "as_shot_white_balance", lambda p: shots[p.name]):
+                mock.patch.object(app.engine, "film_base_balance", lambda p: shots[p.name]):
             win = self.win = window(1440, 900)
             win.add_rolls([test_roll(3, name="AWB load roll")])
             idle(win)
