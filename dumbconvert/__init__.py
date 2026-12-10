@@ -1,6 +1,6 @@
 """DumbConvert: a simple film-negative converter on the NegPy engine."""
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 _LEGACY = ("SimpleNeg", "SimpleNeg")     # where versions up to 0.1.0-beta.2 kept the settings
 

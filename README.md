@@ -15,11 +15,11 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/jiijii0/dumbconvert/releases/tag/v0.2.0"><b>macOS</b></a>
+  <a href="https://github.com/jiijii0/dumbconvert/releases/tag/v0.2.1"><b>macOS</b></a>
   &nbsp;·&nbsp;
-  <a href="https://github.com/jiijii0/dumbconvert/releases/tag/windows-0.2.0"><b>Windows</b></a>
+  <a href="https://github.com/jiijii0/dumbconvert/releases/tag/windows-0.2.1"><b>Windows</b></a>
   &nbsp;·&nbsp;
-  <a href="https://github.com/jiijii0/dumbconvert/releases/tag/linux-0.2.0"><b>Linux</b></a>
+  <a href="https://github.com/jiijii0/dumbconvert/releases/tag/linux-0.2.1"><b>Linux</b></a>
   <br>
   <sub>The Windows and Linux builds have not been tested yet.</sub>
 </p>
@@ -44,11 +44,11 @@ Made for negatives scanned with a digital camera over a white light, colour or B
 
 ## Install
 
-1. Download the zip from the [macOS release](https://github.com/jiijii0/dumbconvert/releases/tag/v0.2.0) and unzip it.
+1. Download the zip from the [macOS release](https://github.com/jiijii0/dumbconvert/releases/tag/v0.2.1) and unzip it.
 2. Move **DumbConvert** to Applications.
 
-Windows: unzip the [Windows release](https://github.com/jiijii0/dumbconvert/releases/tag/windows-0.2.0) and double-click
-`DumbConvert.exe`. Linux: download the [Flatpak](https://github.com/jiijii0/dumbconvert/releases/tag/linux-0.2.0) for your
+Windows: unzip the [Windows release](https://github.com/jiijii0/dumbconvert/releases/tag/windows-0.2.1) and double-click
+`DumbConvert.exe`. Linux: download the [Flatpak](https://github.com/jiijii0/dumbconvert/releases/tag/linux-0.2.1) for your
 machine and run `flatpak install --user DumbConvert-x86_64.flatpak` (or `-aarch64` on ARM).
 These builds have not been tested yet.
 
